@@ -1,0 +1,26 @@
+[11:38:24] queue start: model gpt-6-luna, effort medium, up to 4 parallel agents
+[11:38:24] 10-adapter-core: starting
+[11:38:24] 11-render-bomb: starting
+[11:38:24] 12-freemail: starting
+[11:38:24] 13-domain-validate: starting
+[11:44:49] 11-render-bomb: DONE — 29 passed in 34.35s
+[11:48:58] 13-domain-validate: DONE — 36 passed in 1.13s
+[11:52:23] 10-adapter-core: DONE — 72 passed in 10.06s
+[11:58:48] 12-freemail: DONE — 18 passed in 9.01s
+[12:00:36] audit start: 4 specs, up to 5 passes each, 4 at once
+[12:00:36] 10-adapter-core: audit pass 1/5
+[12:00:36] 13-domain-validate: audit pass 1/5
+[12:00:36] 11-render-bomb: audit pass 1/5
+[12:00:36] 12-freemail: audit pass 1/5
+[12:00:46] complete suite (gate1): FAIL — 1 failed, 290 passed in 106.84s (0:01:46)
+[12:02:09] 13-domain-validate: audit pass 1: verdict clean, tests pass
+[12:02:09] 13-domain-validate: AUDIT CLEAN
+[12:04:19] 12-freemail: audit pass 1: verdict fixed, tests pass
+[12:04:19] 12-freemail: audit pass 2/5
+[12:04:33] 10-adapter-core: audit pass 1: verdict blocked, tests pass
+[12:04:33] 10-adapter-core: AUDIT UNCLEAN
+[12:07:07] audit start: 4 specs, up to 5 passes each, 4 at once
+[12:07:07] 10-adapter-core: audit pass 1/5
+[12:07:07] 11-render-bomb: audit pass 1/5
+[12:07:07] 12-freemail: audit pass 1/5
+[12:07:07] 13-domain-validate: audit pass 1/5

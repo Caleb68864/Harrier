@@ -1,0 +1,3 @@
+{"test_command": ["uv", "run", "--frozen", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider"],
+ "test_env": {"PYTHONDONTWRITEBYTECODE": "1"},
+ "integration_paths": "src/harrier/ and tests/test_hardening_1214_*.py"}

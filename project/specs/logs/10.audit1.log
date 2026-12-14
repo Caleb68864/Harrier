@@ -1,0 +1,1099 @@
+OpenAI Codex v0.177.4
+--------
+workdir: /home/caleb/Projects/Harrier-wt-1214
+model: gpt-6-luna
+provider: openai
+approval: on-request
+sandbox: workspace-write [workdir, /tmp, $TMPDIR]
+reasoning effort: medium
+reasoning summaries: none
+session id: 01a275bc-aa89-71a0-8bf9-f3a6f46279e8
+--------
+user
+# Standing rules for every Luna spec run
+
+You implement exactly one spec (below the divider) in the Harrier repository (this working
+directory), a Python OSINT MCP server. You run unattended; nobody can answer questions. When
+something is ambiguous choose the smaller, safer reading and record the choice in your report.
+
+## Hard limits
+- Other agents edit this same directory on other specs. Edit/create only the paths under
+  "Allowed files" plus your report `project/specs/reports/NN.md` (NN = your spec number; write a
+  `## Result` section starting with `done` or `partial`). Never touch other files.
+- Do not edit `docs/ROADMAP.md`, `README.md`, `pyproject.toml`, `uv.lock`, or `.github/`.
+- No network access, no new dependencies, no git commands that write.
+- Tests must use fakes only. Never run a real OSINT lookup (no sherlock/maigret/theHarvester/
+  PhoneInfoga/holehe runs, no real people, domains, emails or phone numbers). Use obviously fake
+  data: names like "Alex Example", domains ending `.example.test`, phone `+15550100`.
+- Never weaken, skip, xfail or delete an existing test. If an existing test fails because of your
+  change, fix your change (or, if the old behaviour is deliberately replaced by the spec, update
+  only that assertion and say so in the report).
+- Every fix needs a new test that FAILS on the old code. Put new tests in the file the spec names.
+- Do not start work that belongs to another spec.
+
+## Running tests
+`uv run --frozen pytest <paths> -q --tb=short -p no:cacheprovider`. Run focused tests while
+developing; run the complete suite once before finishing (take a baseline first; the suite is
+about 260 tests and takes ~40 s).
+
+## Style
+Python >=3.11, `from __future__ import annotations`, match neighbouring code, small functions,
+no speculative abstractions.
+
+
+---
+
+# Spec 10 - adapter core: selector-free logs, bounded subprocess output, credential scrub
+
+Task: L10
+Depends: none
+Verify: tests/test_hardening_1214_core.py tests/test_adapters.py tests/test_hardening.py tests/test_runner.py
+Requires: tests/test_hardening_1214_core.py
+
+Allowed files: `src/harrier/adapters/__init__.py`, `tests/test_hardening_1214_core.py` (new).
+Read first: `src/harrier/adapters/__init__.py`, `tests/test_hardening.py`, `tests/test_runner.py`.
+
+## A. Selectors out of logs (O35)
+`log_outcome` logs the adapter `reason`, but reasons quote the selector (`not a valid phone
+number: '+15550100x'`) or a tool's stderr tail. In `log_outcome`'s wrapper, find the call's
+selector: the first positional arg if it is a `str`, else the first string among kwargs
+`selector`, `name`, `email`, `first`. (For adapters whose run() takes several name-like args,
+also redact the other `str` positional args and `last`.) Before logging, replace every
+occurrence of each such string (stripped, length >= 3, case-insensitive) in the reason with
+`<selector>`. The result object's own `reason` must stay unchanged. Apply it to both the WARNING
+and the INFO log lines.
+Example: `phone.run("+15550100x")` logs `reason=not a valid phone number: '<selector>'`.
+Tests (use `caplog`, a fake adapter decorated with `log_outcome`, and one real
+`phone.run("+15550100x")` which makes no subprocess call):
+1. reason containing the selector is logged without it, and the returned reason still has it.
+2. a kwarg selector is redacted too.
+3. reason without the selector is logged unchanged.
+4. non-str args (None, int) don't crash.
+
+## B. Bounded subprocess output (O36)
+`_run_killable` uses `communicate()`, which buffers without limit. Add module constant
+`MAX_OUTPUT_BYTES = 5_000_000`. Read stdout and stderr in two daemon reader threads that stop
+storing after the cap (keep draining so the child never blocks, discarding the rest; set a
+shared flag when the cap was exceeded). When the flag is set, kill the process group
+(`_kill_tree`), reap it, and return `CompletedProcess` with the (truncated) text, the real
+returncode (it will be negative from the kill), and stderr ending with the line
+`[harrier: output cap reached; process killed]`. Keep text decoding (`text=True` behaviour:
+decode with `errors="replace"`), the timeout, the job-cancel kill, and the existing
+`TimeoutExpired` behaviour exactly as they are. Keep the `Popen` call keyword arguments tests
+may rely on (list args, shell=False, env, start_new_session).
+Tests (real tiny subprocesses using `sys.executable -c`, no network): 
+1. a child printing 200 KB under a monkeypatched `MAX_OUTPUT_BYTES = 10_000` returns <= 10_000
+   chars of stdout and a stderr containing the cap marker, quickly (< 10 s).
+2. a child printing a small string returns it unchanged and returncode 0.
+3. a child that sleeps 30 s with timeout 1 still raises `subprocess.TimeoutExpired`.
+4. stderr is captured separately from stdout.
+
+## C. Harrier credentials not passed to children (O40)
+In `run_subprocess`, build the child environment as: the given `env` if not None, else a copy of
+`os.environ`; then remove the keys `COURTLISTENER_TOKEN` and `FAMILYSEARCH_ACCESS_TOKEN`. Pass
+the result to `_run_killable` (so `env` is now never None there). Define the names as a module
+tuple `HARRIER_SECRET_ENV`.
+Tests: monkeypatch both vars into `os.environ`, run a child `python -c` that prints
+`sorted(k for k in os.environ if k in (...))` and assert neither is visible, while an unrelated
+fake var (`HARRIER_TEST_VISIBLE=1`) still is; also when an explicit `env` containing the secret
+is passed, it is dropped.
+
+Out of scope: any adapter module, `verify.py`, `sweep.py`.
+
+
+---
+
+# Audit pass 1 of 5
+
+This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/10.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+
+Then write `project/specs/reports/10.audit.md` whose first line is exactly one of:
+- `Verdict: clean` — you found nothing to change and the focused tests pass;
+- `Verdict: fixed` — you changed something in the spec's own code, tests or docs (list every change below). Writing this audit file and the report section is bookkeeping, never a change: if that is all you did, the verdict is `clean`;
+- `Verdict: blocked` — something cannot be fixed within this spec's files (say what).
+Append a short `## Audit 1 (round started 2026-12-14 12:07)` section to `project/specs/reports/10.md` with the same verdict and changes, even when earlier audit sections exist. The audit file above is required in every case. Be strict: `clean` only when truly nothing is missing.
+
+2026-12-14T18:07:15.144881Z ERROR codex_models_manager::manager: failed to renew cache TTL: EOF while parsing a value at line 1 column 0
+codex
+I’ll compare the implementation, tests, and report against each clause, then run the specified focused tests and record the audit verdict. I’ll limit edits to the spec-owned files and the two report files.
+exec
+/usr/bin/zsh -lc "sed -n '1,280p' src/harrier/adapters/__init__.py && printf '\\n--- HARDENING ---\\n' && sed -n '1,260p' tests/test_hardening.py && printf '\\n--- RUNNER ---\\n' && sed -n '1,300p' tests/test_runner.py && printf '\\n--- REPORT ---\\n' && cat project/specs/reports/10.md && printf '\\n--- OWNED TEST ---\\n' && sed -n '1,320p' tests/test_hardening_1214_core.py" in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 133ms:
+"""Adapter package: one module per free OSINT tool.
+
+Every adapter exposes ``run(selector, **opts) -> AdapterResult`` and normalizes
+its tool's output into :class:`~harrier.schema.Finding` objects. The cardinal
+rule (spec A-2 / graceful degradation): a missing binary, missing import, bad
+selector, or tool crash must yield ``status="unavailable"`` (or ``"blocked"`` /
+``"error"``) with an empty finding list — it must NEVER raise out of the sweep.
+A tool that overruns its own timeout is ``"timeout"``, the same word the sweep
+uses for a job that overruns the runner's budget (roadmap O32).
+
+Shared plumbing lives here:
+  * :func:`validate_selector` — rejects shell metacharacters (A-2).
+  * :func:`run_subprocess` — list-args only, no shell, 30s timeout.
+  * :class:`AdapterResult` — a list of findings that also carries ``.status``.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+import os
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from typing import Any, Callable, Iterable
+
+from harrier.schema import Finding
+
+# Default per-adapter subprocess timeout (seconds), per spec.
+DEFAULT_TIMEOUT = 30
+# Bounds for caller-supplied timeouts: <=0 would "time out" instantly (a fake
+# unavailable), and an unbounded value could hang a direct MCP tool call.
+MIN_TIMEOUT = 1
+MAX_TIMEOUT = 300
+MAX_OUTPUT_BYTES = 5_000_000
+HARRIER_SECRET_ENV = ("COURTLISTENER_TOKEN", "FAMILYSEARCH_ACCESS_TOKEN")
+
+
+def clamp_timeout(timeout, default: int = DEFAULT_TIMEOUT) -> int:
+    """Coerce a caller-supplied timeout to an int in [MIN_TIMEOUT, MAX_TIMEOUT]."""
+    try:
+        t = int(timeout)
+    except (TypeError, ValueError):
+        t = default
+    return max(MIN_TIMEOUT, min(MAX_TIMEOUT, t))
+
+# Characters that must never reach a selector we hand to a subprocess or URL.
+# We pass args as a list (no shell), but validating anyway is defense in depth.
+# Path separators (`/`, `\`) are included: a selector becomes part of a temp
+# result-file path (username.py), so `../x` would traverse outside the temp dir
+# on the read side. Usernames/domains never legitimately contain a slash.
+_SHELL_METACHARS = set(";&|`$><\n\r\t\\/\"'(){}[]!*?~")
+
+
+class SelectorError(ValueError):
+    """Raised internally when a selector fails validation; never escapes run()."""
+
+
+def validate_selector(selector: str) -> str:
+    """Return the stripped selector, or raise SelectorError on unsafe input.
+
+    Rejects empty selectors and any containing shell metacharacters or
+    whitespace. Callers convert the exception into an ``unavailable``/``error``
+    result rather than letting it propagate.
+    """
+    if not isinstance(selector, str):
+        raise SelectorError("selector must be a string")
+    s = selector.strip()
+    if not s:
+        raise SelectorError("empty selector")
+    if any(ch in _SHELL_METACHARS for ch in s):
+        raise SelectorError(f"selector contains disallowed characters: {selector!r}")
+    if any(ch.isspace() for ch in s):
+        raise SelectorError("selector contains whitespace")
+    if s.startswith("-"):
+        # The selector is a positional argv entry; a leading dash would be parsed
+        # by sherlock/maigret/theHarvester as an OPTION (argument injection,
+        # e.g. ``--output=x``) rather than a username/domain.
+        raise SelectorError(f"selector may not start with '-': {selector!r}")
+    return s
+
+
+class AdapterResult(list):
+    """A list of Findings that also carries the adapter's ``status``.
+
+    Subclassing ``list`` lets callers treat the result as the findings list
+    (``for f in result`` / ``result == []``) while still reading
+    ``result.status`` and ``result.tool`` — satisfying both the runner and the
+    ``status``-oriented acceptance tests.
+    """
+
+    def __init__(self, findings: Iterable[Finding] | None = None, *, status: str,
+                 tool: str, reason: str | None = None,
+                 next_steps: Iterable[str] | None = None):
+        super().__init__(findings or [])
+        self.status = status
+        self.tool = tool
+        self.reason = reason
+        # Things for the analyst to do by hand (e.g. searches to run); not
+        # findings, because nothing was observed.
+        self.next_steps = list(next_steps or [])
+
+    @property
+    def findings(self) -> list[Finding]:
+        return list(self)
+
+
+# Statuses that are not a degradation (blocked = a manual step, by design).
+_HEALTHY = {"ok", "empty", "blocked"}
+
+
+def _outcome(result: Any) -> tuple[str | None, str | None]:
+    """``(status, reason)`` of an adapter return (AdapterResult or the
+    people_search dict)."""
+    if isinstance(result, AdapterResult):
+        return result.status, result.reason
+    if isinstance(result, dict):
+        reason = result.get("reason")
+        if not isinstance(reason, str):
+            reason = next((f.reason for f in result.get("findings") or []
+                           if getattr(f, "reason", None)), None)
+        return result.get("status"), reason
+    return None, None
+
+
+def log_outcome(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Log an adapter ``run()``'s degraded outcomes to ``harrier.adapters.<name>``.
+
+    Stdio MCP: stdout is the protocol channel, so this goes through logging
+    (stderr). error/unavailable/timeout log at WARNING; a healthy status that
+    still carries a reason (partial failure, rate limits) logs at INFO;
+    ``blocked`` (a manual step by design) is not logged. An exception escaping ``run()`` (a contract breach) is
+    logged and re-raised. Selectors are not logged.
+    """
+    log = logging.getLogger(fn.__module__)
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            result = fn(*args, **kwargs)
+        except Exception:
+            log.exception("adapter raised (contract breach)")
+            raise
+        status, reason = _outcome(result)
+        selectors = []
+        if args and isinstance(args[0], str):
+            selectors.append(args[0])
+        else:
+            for key in ("selector", "name", "email", "first"):
+                value = kwargs.get(key)
+                if isinstance(value, str):
+                    selectors.append(value)
+                    break
+        # Name based adapters may pass first and last names separately.
+        selectors.extend(value for value in args[1:] if isinstance(value, str))
+        if isinstance(kwargs.get("last"), str):
+            selectors.append(kwargs["last"])
+        safe_reason = reason
+        if isinstance(safe_reason, str):
+            for selector in selectors:
+                selector = selector.strip()
+                if len(selector) >= 3:
+                    safe_reason = _replace_case_insensitive(safe_reason, selector, "<selector>")
+        if status is not None and status not in _HEALTHY:
+            log.warning("adapter degraded status=%s reason=%s", status,
+                        safe_reason or "unspecified")
+        elif reason and status != "blocked":
+            # A blocked result's reason is the manual step, which quotes the
+            # searched name; it's by design, so leave it out of the log.
+            log.info("adapter note status=%s reason=%s", status, safe_reason)
+        return result
+
+    return wrapper
+
+
+def binary_available(name: str) -> bool:
+    """True if ``name`` resolves to an executable on PATH."""
+    return shutil.which(name) is not None
+
+
+def run_subprocess(args: list[str], timeout: int = DEFAULT_TIMEOUT,
+                   env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    """Run a subprocess safely: list args, no shell, bounded timeout.
+
+    Runs with ``shell=False`` always; ``env`` replaces the environment
+    (``None`` inherits it). Raises the usual subprocess exceptions
+    (``FileNotFoundError``, ``TimeoutExpired``); adapters catch these and
+    degrade. ``args`` MUST be a list.
+
+    Inside a runner job the timeout is also capped to the job's remaining
+    budget, and the process is killed as soon as the job is cancelled (the
+    runner gave up waiting), so a timed-out sweep leaves nothing running.
+    """
+    if not isinstance(args, list):  # guardrail: never accept a shell string
+        raise SelectorError("subprocess args must be a list, never a shell string")
+    from harrier.runner import job_remaining
+    child_env = dict(os.environ if env is None else env)
+    for key in HARRIER_SECRET_ENV:
+        child_env.pop(key, None)
+    return _run_killable(args, job_remaining(clamp_timeout(timeout)), child_env)
+
+
+_POLL = 0.1  # seconds between cancel checks
+_OUTPUT_CAP_MARKER = "[harrier: output cap reached; process killed]"
+
+
+def _replace_case_insensitive(text: str, needle: str, replacement: str) -> str:
+    import re
+    return re.sub(re.escape(needle), lambda _: replacement, text, flags=re.IGNORECASE)
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill the tool and anything it spawned (it runs in its own session)."""
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _run_killable(args: list[str], limit: float,
+                  env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    """``subprocess.run`` that also stops when the current runner job is
+    cancelled, and kills the whole process group (not just the child)."""
+    from harrier.runner import job_cancelled
+
+    if limit <= 0:
+        raise subprocess.TimeoutExpired(args, 0)
+    proc = subprocess.Popen(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        shell=False,
+        env=env,
+        start_new_session=(os.name == "posix"),
+    )
+    deadline = time.monotonic() + limit
+    exceeded = threading.Event()
+    buffers = {"stdout": bytearray(), "stderr": bytearray()}
+
+    def drain(name: str, pipe) -> None:
+        while True:
+            chunk = pipe.read(1024)
+            if not chunk:
+                return
+            encoded = chunk.encode(errors="replace")
+            remaining = MAX_OUTPUT_BYTES - len(buffers[name])
+            if remaining > 0:
+                buffers[name].extend(encoded[:remaining])
+            if len(encoded) > remaining:
+                exceeded.set()
+                _kill_tree(proc)
+
+    readers = [threading.Thread(target=drain, args=(name, pipe), daemon=True)
+               for name, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr))]
+    for reader in readers:
+        reader.start()
+    try:
+        while True:
+            if exceeded.is_set():
+                _kill_tree(proc)
+                proc.wait()
+                break
+            if proc.poll() is not None:
+                break
+            if job_cancelled() or time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(args, limit) from None
+            time.sleep(min(_POLL, max(0.01, deadline - time.monotonic())))
+    except BaseException:
+        _kill_tree(proc)
+        proc.wait()
+        for reader in readers:
+            reader.join()
+        raise
+    for reader in readers:
+
+--- HARDENING ---
+"""Hardening regressions (2026-11-09): adapters must never raise on malformed
+tool/API output and must report actionable reasons on failure."""
+
+import io
+import json
+
+import pytest
+import subprocess
+
+import harrier.adapters.court as court
+import harrier.adapters.genealogy as genealogy
+from harrier.adapters import domain, phone, username
+
+
+def _urlopen_returning(payload):
+    class Ctx:
+        def __enter__(self):
+            return io.BytesIO(json.dumps(payload).encode())
+
+        def __exit__(self, *a):
+            return False
+
+    return lambda req, timeout=15: Ctx()
+
+
+# --- malformed JSON shapes ----------------------------------------------------
+
+def test_court_non_dict_payload_does_not_raise(monkeypatch):
+    monkeypatch.setattr(court, "_fetch", lambda q, t: (200, ["not", "a", "dict"]))
+    res = court.run("Amanda Bennett")
+    assert res.status == "empty"
+    assert res == []
+
+
+def test_court_non_string_fields_do_not_raise(monkeypatch):
+    payload = {"results": [{"caseName": 12345, "absolute_url": 7, "court": None}]}
+    monkeypatch.setattr(court, "_fetch", lambda q, t: (200, payload))
+    res = court.run("Amanda Bennett")
+    assert res.status == "ok"
+    assert res[0].value == "12345"
+    assert res[0].url is None
+
+
+def test_genealogy_malformed_payloads_do_not_raise(monkeypatch):
+    monkeypatch.setenv("FAMILYSEARCH_ACCESS_TOKEN", "x")
+    for payload in (["junk"], {"entries": ["junk", {"content": "x"}]},
+                    {"entries": [{"content": {"gedcomx": {"persons": ["x"]}}}]},
+                    {"entries": [{"content": {"gedcomx": {"persons": [
+                        {"names": [{"nameForms": []}]}]}}}]}):
+        monkeypatch.setattr(genealogy.urllib.request, "urlopen",
+                            _urlopen_returning(payload))
+        res = genealogy.run("Amanda", "Bennett")
+        assert res.status in ("ok", "empty")
+
+
+def test_domain_report_malformed_shapes(tmp_path):
+    (tmp_path / "report.json").write_text(json.dumps(["not a dict"]))
+    assert domain._parse_report(str(tmp_path), "example.com") == []
+    (tmp_path / "report.json").write_text(
+        json.dumps({"emails": [None, 5, "a@example.com"], "hosts": "notalist"}))
+    res = domain._parse_report(str(tmp_path), "example.com")
+    assert [f.value for f in res] == ["a@example.com"]
+
+
+def test_phone_unexpected_output_does_not_raise():
+    # Drifted output (here JSON, which `scan` doesn't print in v2.11.0) must
+    # not raise; with no "Results for" section there is nothing to report.
+    out = json.dumps({"result": {"carrier": {"name": "X"}, "country": 1}})
+    assert phone._parse(out, "+15555550100") == []
+
+
+# --- sweep sources[] carries the cause of degradation -------------------------
+
+def test_sweep_sources_carry_exception_reason():
+    from harrier import sweep
+    from harrier.adapters import AdapterResult
+
+    raw = [("username", KeyError("site_list")),
+           ("username", AdapterResult(status="error", tool="sherlock",
+                                      reason="sherlock failed (exit 2)")),
+           ("court", TimeoutError())]
+    rows = [sweep._normalize(t, r) for t, r in raw]
+    reasons = [sweep._reason(r) for _, r in raw]
+    by_tool = {s["tool"]: s for s in sweep._merge_sources(rows, reasons)}
+    assert "KeyError: 'site_list'" in by_tool["username"]["reasons"]
+    assert "sherlock failed (exit 2)" in by_tool["username"]["reasons"]
+    assert by_tool["court"]["status"] == "timeout"
+    assert by_tool["court"]["reasons"]
+
+
+def test_merge_sources_backward_compatible_without_reasons():
+    from harrier import sweep
+    out = sweep._merge_sources([("email", "ok", [])])
+    assert out == [{"tool": "email", "status": "ok", "count": 0}]
+
+
+# --- email: backend failures are reported, not a silent "ok" -----------------
+
+def test_email_all_backends_failing_is_error_with_reason(monkeypatch):
+    from harrier.adapters import email
+
+    monkeypatch.setattr(email, "_lib_importable", lambda m: True)
+
+    def boom_holehe(addr, errors=None, notes=None):
+        errors.append("holehe failed (ConnectError: dns)")
+        return []
+
+    def boom_social(addr, errors=None):
+        errors.append("socialscan failed (RuntimeError)")
+        return []
+
+    monkeypatch.setattr(email, "_run_holehe", boom_holehe)
+    monkeypatch.setattr(email, "_run_socialscan", boom_social)
+    res = email.run("a@example.com")
+    assert res.status == "error"
+    assert "ConnectError" in res.reason and "socialscan" in res.reason
+
+
+def test_email_one_backend_failing_keeps_ok_with_reason(monkeypatch):
+    from harrier.adapters import email
+
+    monkeypatch.setattr(email, "_lib_importable", lambda m: True)
+    monkeypatch.setattr(email, "_run_holehe", lambda a, errors=None, notes=None: [])
+
+    def boom_social(addr, errors=None):
+        errors.append("socialscan failed (RuntimeError)")
+        return []
+
+    monkeypatch.setattr(email, "_run_socialscan", boom_social)
+    res = email.run("a@example.com")
+    assert res.status == "ok"
+    assert "socialscan failed" in res.reason
+
+
+def test_holehe_import_failure_records_reason(monkeypatch):
+    import builtins
+
+    from harrier.adapters import email
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *a, **k):
+        if name.startswith("holehe"):
+            raise ImportError("no holehe")
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    errors: list[str] = []
+    assert email._run_holehe("a@example.com", errors) == []
+    assert errors and "holehe import failed" in errors[0]
+
+
+# --- verify: scheme guard on the render path; non-2xx is never "reachable" ---
+
+def test_verify_never_renders_non_http_url(monkeypatch):
+    from harrier import verify
+    from harrier.schema import Finding
+
+    rendered: list[str] = []
+
+    def render(url):
+        rendered.append(url)
+        return "<html><title>wademan</title></html>"
+
+    for bad in ("file:///etc/passwd", "ftp://example.com/x", "javascript:alert(1)"):
+        f = Finding(selector="amandawademan", source_tool="sherlock", url=bad,
+                    exists=True)
+        verify.verify_finding(f, {"maiden": "Wademan"}, render_fn=render)
+        assert f.raw["verify"]["verdict"] == "unverifiable"
+        assert f.confidence == "low"
+    assert rendered == []
+
+    # _render_page itself must refuse too (defense in depth).
+    assert verify._render_page("file:///etc/passwd") is None
+
+
+def test_verify_server_error_is_unverifiable_not_reachable(monkeypatch):
+    from harrier import verify
+    from harrier.schema import Finding
+
+    for code in (500, 502, 504, 400, 408):
+        monkeypatch.setattr(verify, "_fetch", lambda url, timeout=10, c=code: (c, ""))
+        f = Finding(selector="amandawademan", source_tool="sherlock",
+                    url="https://example.com/amandawademan", exists=True)
+        verify.verify_finding(f, {"maiden": "Wademan"}, render_fn=None)
+        v = f.raw["verify"]
+        assert v["verdict"] == "unverifiable", code
+        assert v["status"] == code
+        assert "200" not in f.reason
+
+
+# --- input validation ---------------------------------------------------------
+
+def test_validate_selector_rejects_leading_dash_option_injection():
+    import pytest
+
+    from harrier.adapters import SelectorError, validate_selector
+
+    for bad in ("--output=evil.txt", "-h", "--version", " -x"):
+        with pytest.raises(SelectorError):
+            validate_selector(bad)
+    assert validate_selector("a-b") == "a-b"  # interior dashes are fine
+
+
+def test_username_and_domain_refuse_option_like_selectors(monkeypatch):
+    from harrier.adapters import domain, username
+
+    called = []
+    monkeypatch.setattr(username, "binary_available", lambda n: True)
+    monkeypatch.setattr(username, "run_subprocess", lambda *a, **k: called.append(a))
+    monkeypatch.setattr(domain, "binary_available", lambda n: True)
+    monkeypatch.setattr(domain, "run_subprocess", lambda *a, **k: called.append(a))
+    assert username.run("--output=x.txt").status == "error"
+    assert domain.run("--filename=x.json").status == "error"
+    assert called == []
+
+
+def test_generate_candidates_respects_zero_and_negative_max():
+    from harrier.candidates import generate_candidates
+
+    assert generate_candidates("amanda", "bennett", max=0) == []
+    assert generate_candidates("amanda", "bennett", max=-3) == []
+    assert len(generate_candidates("amanda", "bennett", max=1)) == 1
+
+
+def test_investigate_clamps_max_rounds(monkeypatch):
+    from harrier import investigate as inv
+    from harrier.adapters import AdapterResult
+    from harrier.schema import Finding
+
+    n = {"i": 0}
+
+    def fake_sweep(name, **kw):
+        # Every round "discovers" a brand-new distinctive surname.
+        n["i"] += 1
+        tok = "zzq" + "abcdefghijklmnopqrstuvwxyz"[n["i"] % 26] * 6
+        f = Finding(selector="x", source_tool="maigret", url=f"https://e.com/{n['i']}",
+                    exists=True, raw={"ids": {"fullname": tok},
+                                      "verify": {"verdict": "corroborated"}})
+        return {"findings": [f], "sources": []}
+
+    monkeypatch.setattr(inv.sweep_mod, "person_sweep", fake_sweep)
+    monkeypatch.setattr(inv.court_mod, "run",
+                        lambda *a, **k: AdapterResult(status="empty", tool="courtlistener"))
+    res = inv.investigate("Amanda Bennett", max_rounds=10_000)
+    assert res["rounds_run"] <= inv.MAX_ROUNDS
+
+
+# --- assist: no "None" in queries; jurisdiction only from a 2-letter code ------
+
+def test_assist_no_none_in_links_without_location():
+    from harrier.assist import manual_assist_links
+
+    links = manual_assist_links("Amanda Bennett")
+    assert all("None" not in (l["url"] + l["note"]) for l in links)
+
+
+def test_assist_opencorporates_jurisdiction_is_valid():
+    from harrier.assist import manual_assist_links
+
+
+--- RUNNER ---
+"""Regression tests for the fan-out runner's sync boundary.
+
+The MCP tool boundary calls ``run_jobs_sync`` while FastMCP's own event loop is
+running. A bare ``asyncio.run`` there raises "cannot be called from a running
+event loop" — which silently broke ``person_sweep`` / ``investigate`` in a live
+server while leaving the pure-sync tools (court/manual_assist) working. These
+tests pin both entry contexts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+from harrier.runner import run_coro_sync, run_in_thread, run_jobs_sync
+
+
+def test_run_jobs_sync_from_plain_sync_context():
+    """The tests/CLI path: no loop running — runs inline."""
+    assert run_jobs_sync([("a", lambda: 1), ("b", lambda: 2)]) == [("a", 1), ("b", 2)]
+
+
+def test_run_jobs_sync_from_running_loop():
+    """The MCP path: a loop is already running — must not raise, must return."""
+
+    async def main():
+        # Called exactly as a sync FastMCP tool body would be, mid-event-loop.
+        return run_jobs_sync([("x", lambda: 42)])
+
+    assert asyncio.run(main()) == [("x", 42)]
+
+
+def test_run_jobs_sync_surfaces_exceptions_not_raise():
+    """A failing job comes back as the exception object, never crashes the sweep."""
+
+    def boom():
+        raise ValueError("nope")
+
+    out = dict(run_jobs_sync([("good", lambda: 5), ("bad", boom)]))
+    assert out["good"] == 5
+    assert isinstance(out["bad"], ValueError)
+
+
+async def _echo(v):
+    return v
+
+
+def test_run_in_thread_inline_and_in_loop():
+    """Sync-only work (e.g. Playwright sync API) runs off a running loop."""
+    import threading
+
+    # No loop: runs inline on the calling thread.
+    assert run_in_thread(lambda: threading.current_thread().name) == \
+        threading.current_thread().name
+
+    # In-loop: must offload to a DIFFERENT thread (where sync-only libs are legal).
+    async def main():
+        return run_in_thread(lambda: threading.current_thread().name)
+
+    assert asyncio.run(main()) != threading.current_thread().name
+
+
+def test_run_coro_sync_inline_and_in_loop():
+    """The shared sync↔async choke point works in both contexts (holehe uses it)."""
+    # sync context
+    assert run_coro_sync(lambda: _echo(5)) == 5
+
+    # in-loop context (the direct-tool path that would otherwise silently no-op)
+    async def main():
+        return run_coro_sync(lambda: _echo(7))
+
+    assert asyncio.run(main()) == 7
+
+
+# --- O2: a runner timeout must stop the work, not just the wait -------------
+
+import os
+import sys
+import time
+
+import pytest
+
+from harrier.adapters import run_subprocess
+from harrier.runner import (JobBudget, _JOB_BUDGET, current_budget,
+                            job_remaining, run_jobs)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:  # a zombie is dead for our purposes
+        with open(f"/proc/{pid}/stat") as fh:
+            return fh.read().split(")")[-1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def _wait_dead(pids, within=3.0) -> list[int]:
+    end = time.monotonic() + within
+    while time.monotonic() < end:
+        alive = [p for p in pids if _alive(p)]
+        if not alive:
+            return []
+        time.sleep(0.05)
+    return [p for p in pids if _alive(p)]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_timed_out_subprocess_and_its_children_are_killed(tmp_path):
+    pidfile = tmp_path / "pids"
+    # The tool starts a child of its own (like sherlock's workers would) and
+    # both would outlive the runner's 1s budget by a lot.
+    script = f'sleep 20 & echo $$ $! > {pidfile}; wait'
+
+    def job():
+        return run_subprocess(["sh", "-c", script], timeout=60)
+
+    async def main():
+        start = time.monotonic()
+        out = await run_jobs([("slow", job)], timeout=1, jitter=0)
+        elapsed = time.monotonic() - start
+        for _ in range(40):  # the shell writes its pids almost at once
+            if pidfile.exists() and pidfile.read_text().strip():
+                break
+            time.sleep(0.05)
+        pids = [int(p) for p in pidfile.read_text().split()]
+        # Checked BEFORE asyncio.run's executor shutdown can wait for the thread.
+        return out, elapsed, pids, _wait_dead(pids)
+
+    start = time.monotonic()
+    out, elapsed, pids, still_alive = asyncio.run(main())
+    total = time.monotonic() - start
+    assert isinstance(out[0][1], TimeoutError)
+    assert elapsed < 3
+    assert len(pids) == 2
+    assert still_alive == [], f"timed-out job left processes running: {still_alive}"
+    assert total < 5  # nothing kept the sync boundary waiting on the old job
+
+
+def test_subprocess_timeout_from_the_job_budget_is_a_job_timeout():
+    """O19: run_subprocess's timeout is capped to the job budget, so it can
+    fire a hair before wait_for does. That must still read as the runner's
+    TimeoutError (sweep status "timeout"), not a TimeoutExpired ("error").
+    Forced deterministically: the job spends its budget, then raises."""
+    import subprocess
+
+    def job():
+        current_budget().deadline = time.monotonic() - 0.01  # budget spent
+        raise subprocess.TimeoutExpired(["tool"], 0.99)
+
+    [(_, result)] = asyncio.run(run_jobs([("slow", job)], timeout=30, jitter=0))
+    assert isinstance(result, TimeoutError)
+    assert isinstance(result.__cause__, subprocess.TimeoutExpired)
+
+
+def test_subprocess_own_short_timeout_keeps_its_type():
+    """A tool's own timeout well inside the job budget is not a job timeout."""
+    import subprocess
+
+    def job():
+        raise subprocess.TimeoutExpired(["tool"], 0.1)
+
+    [(_, result)] = asyncio.run(run_jobs([("t", job)], timeout=30, jitter=0))
+    assert type(result) is subprocess.TimeoutExpired
+
+
+def test_job_remaining_reflects_the_job_deadline():
+    assert job_remaining(30) == 30  # outside a job: unchanged
+    token = _JOB_BUDGET.set(JobBudget(deadline=time.monotonic() + 2))
+    try:
+        assert 0 < job_remaining(30) <= 2
+        _JOB_BUDGET.get().cancel.set()
+        assert job_remaining(30) == 0
+    finally:
+        _JOB_BUDGET.reset(token)
+
+
+def test_people_search_navigation_is_capped_to_job_budget(monkeypatch):
+    from harrier.adapters import people_search
+
+    seen = {}
+
+    class Page:
+        def goto(self, url, timeout, **k):
+            seen["timeout"] = timeout
+
+            class R:
+                status = 200
+            return R()
+
+        def content(self):
+            return "<html></html>"
+
+    class Browser:
+        def new_context(self, **k):
+            return type("C", (), {"new_page": lambda self: Page()})()
+
+        def close(self):
+            pass
+
+    class PW:
+        chromium = type("Ch", (), {"launch": lambda self, **k: Browser()})()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    token = _JOB_BUDGET.set(JobBudget(deadline=time.monotonic() + 2))
+    try:
+        people_search._fetch(PW, "Jane Doe", None, "example.invalid")
+    finally:
+        _JOB_BUDGET.reset(token)
+    assert 0 < seen["timeout"] <= 2000
+
+--- REPORT ---
+## Result
+
+done
+
+Implemented Spec 10 in `src/harrier/adapters/__init__.py` with regressions in `tests/test_hardening_1214_core.py`.
+
+- Adapter warning and info reasons redact selector strings case-insensitively while preserving returned reasons.
+- Subprocess output is drained by daemon readers, stored up to `MAX_OUTPUT_BYTES` per stream, and the process group is killed on overflow. The truncation marker is appended to stderr.
+- `run_subprocess` removes Harrier credential variables from both inherited and explicit child environments.
+
+Validation: the new core tests pass (8 passed). The baseline full suite and post-change full suite both remained running after their initial progress and did not finish in the available run window; the same stall also occurred when running `tests/test_runner.py` alone. The focused core test completed successfully. `UV_CACHE_DIR=/tmp/harrier-uv-cache` was used because the default uv cache path is read-only here.
+
+Ambiguity choice: the output cap applies independently to stdout and stderr, matching the requirement that each reader stores only up to the cap. The marker is added after captured stderr, so its text is additional to the capped captured bytes.
+
+## Audit 1 (round started 2026-12-14 12:00)
+
+Verdict: blocked. No implementation changes. The core test file passes independently (9 passed), but the required combined focused command stalled after 51 passing dots and was interrupted; the remaining verification could not be completed.
+
+--- OWNED TEST ---
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import sys
+import time
+
+import pytest
+
+from harrier import adapters
+from harrier.adapters import log_outcome
+
+
+def test_log_outcome_redacts_positional_selector_and_preserves_result(caplog):
+    @log_outcome
+    def fake(selector):
+        return adapters.AdapterResult(status="error", tool="fake",
+                                      reason=f"bad selector {selector}")
+
+    with caplog.at_level(logging.WARNING):
+        result = fake("Alex Example")
+    assert "Alex Example" not in caplog.text
+    assert "bad selector <selector>" in caplog.text
+    assert "Alex Example" in result.reason
+
+
+def test_log_outcome_redacts_kwarg_selector(caplog):
+    @log_outcome
+    def fake(*, selector):
+        return adapters.AdapterResult(status="error", tool="fake",
+                                      reason=f"bad {selector}")
+
+    with caplog.at_level(logging.WARNING):
+        fake(selector="fake-selector")
+    assert "bad <selector>" in caplog.text
+    assert "fake-selector" not in caplog.text
+
+
+def test_log_outcome_redacts_selector_from_info_log(caplog):
+    @log_outcome
+    def fake(selector):
+        return adapters.AdapterResult(status="ok", tool="fake",
+                                      reason=f"partial result for {selector}")
+
+    with caplog.at_level(logging.INFO):
+        fake("fake-selector")
+    assert "partial result for <selector>" in caplog.text
+    assert "fake-selector" not in caplog.text
+
+
+def test_log_outcome_leaves_reason_without_selector_and_ignores_nonstrings(caplog):
+    @log_outcome
+    def fake(selector, count):
+        return adapters.AdapterResult(status="error", tool="fake", reason="tool failed")
+
+    with caplog.at_level(logging.WARNING):
+        result = fake(None, 4)
+    assert "reason=tool failed" in caplog.text
+    assert result.reason == "tool failed"
+
+
+def test_phone_invalid_selector_is_redacted_from_log(caplog):
+    from harrier.adapters import phone
+
+    with caplog.at_level(logging.WARNING):
+        result = phone.run("+15550100x")
+    assert "+15550100x" not in caplog.text
+    assert "<selector>" in caplog.text
+    assert "+15550100x" in result.reason
+
+
+def test_run_subprocess_caps_output(monkeypatch):
+    monkeypatch.setattr(adapters, "MAX_OUTPUT_BYTES", 10_000)
+    started = time.monotonic()
+    proc = adapters.run_subprocess(
+        [sys.executable, "-c", "import sys; sys.stdout.write('x'*200000); sys.stdout.flush()"],
+        timeout=5,
+    )
+    assert time.monotonic() - started < 10
+    assert len(proc.stdout) <= 10_000
+    assert proc.stderr.rstrip().endswith("[harrier: output cap reached; process killed]")
+    assert proc.returncode < 0
+
+
+def test_run_subprocess_small_output_and_separate_streams():
+    proc = adapters.run_subprocess(
+        [sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr)"]
+    )
+    assert proc.returncode == 0
+    assert proc.stdout == "out\n"
+    assert proc.stderr == "err\n"
+
+
+def test_run_subprocess_timeout_still_raises():
+    with pytest.raises(subprocess.TimeoutExpired):
+        adapters.run_subprocess([sys.executable, "-c", "import time; time.sleep(30)"], timeout=1)
+
+
+def test_run_subprocess_removes_harrier_secrets_from_inherited_and_explicit_env(monkeypatch):
+    for key in adapters.HARRIER_SECRET_ENV:
+        monkeypatch.setenv(key, "fake-secret")
+    monkeypatch.setenv("HARRIER_TEST_VISIBLE", "1")
+    code = "import os; print(sorted(k for k in os.environ if k in ('COURTLISTENER_TOKEN','FAMILYSEARCH_ACCESS_TOKEN','HARRIER_TEST_VISIBLE')))"
+    inherited = adapters.run_subprocess([sys.executable, "-c", code])
+    assert inherited.stdout.strip() == "['HARRIER_TEST_VISIBLE']"
+
+    explicit = {"COURTLISTENER_TOKEN": "fake-secret", "HARRIER_TEST_VISIBLE": "1"}
+    supplied = adapters.run_subprocess([sys.executable, "-c", code], env=explicit)
+    assert supplied.stdout.strip() == "['HARRIER_TEST_VISIBLE']"
+
+exec
+/usr/bin/zsh -lc "sed -n '280,380p' src/harrier/adapters/__init__.py; rg -n \"Acceptance|test_[0-9]{2}_|Spec 10|10.audit\" project/specs" in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 81ms:
+    for reader in readers:
+        reader.join()
+    out = bytes(buffers["stdout"]).decode(errors="replace")
+    err = bytes(buffers["stderr"]).decode(errors="replace")
+    if exceeded.is_set():
+        err = f"{err.rstrip()}\n{_OUTPUT_CAP_MARKER}" if err else _OUTPUT_CAP_MARKER
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
+def as_text(value) -> str | None:
+    """Coerce an untrusted tool/API field to ``str`` (or None).
+
+    Tool and API output drifts; a dict/int where a string was expected must not
+    raise a pydantic ValidationError out of an adapter. Strings pass through,
+    scalars are stringified, containers/None become None.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float, bool)):
+        return str(value)
+    return None
+
+
+def exit_failure_reason(tool: str, proc: subprocess.CompletedProcess,
+                        limit: int = 300) -> str | None:
+    """Return an actionable reason if ``proc`` exited non-zero, else None.
+
+    Includes the exit code and the tail of stderr (or stdout) so the calling
+    agent can tell "tool ran, found nothing" apart from "tool failed".
+    """
+    rc = getattr(proc, "returncode", 0)
+    if not rc:
+        return None
+    detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+    if len(detail) > limit:
+        detail = "..." + detail[-limit:]
+    msg = f"{tool} failed (exit {rc})"
+    return f"{msg}: {detail}" if detail else msg
+project/specs/reports/10.md:5:Implemented Spec 10 in `src/harrier/adapters/__init__.py` with regressions in `tests/test_hardening_1214_core.py`.
+project/specs/logs/11.audit1.log:81:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/11.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/10.audit1.log:46:# Spec 10 - adapter core: selector-free logs, bounded subprocess output, credential scrub
+project/specs/logs/10.audit1.log:108:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/10.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/10.audit1.log:110:Then write `project/specs/reports/10.audit.md` whose first line is exactly one of:
+project/specs/logs/10.audit1.log:888:Implemented Spec 10 in `src/harrier/adapters/__init__.py` with regressions in `tests/test_hardening_1214_core.py`.
+project/specs/logs/10.audit1.log:1015:/usr/bin/zsh -lc "sed -n '280,380p' src/harrier/adapters/__init__.py; rg -n \"Acceptance|test_[0-9]{2}_|Spec 10|10.audit\" project/specs" in /home/caleb/Projects/Harrier-wt-1214
+project/specs/logs/11.audit1.prompt.md:69:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/11.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/12.audit2.log:78:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/12.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/10.audit1.last.md:3:I made no implementation changes. I recorded the audit in [10.audit.md](/home/caleb/Projects/Harrier-wt-1214/project/specs/reports/10.audit.md) and appended the audit section to [10.md](/home/caleb/Projects/Harrier-wt-1214/project/specs/reports/10.md).
+project/specs/logs/12.audit1.log:77:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/12.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/12.audit1.log:88:/usr/bin/zsh -lc "sed -n '1,260p' src/harrier/sweep.py && printf '\\n--- hardening tests ---\\n' && sed -n '1,300p' tests/test_hardening_1214_sweep.py && printf '\\n--- existing sweep tests ---\\n' && sed -n '1,260p' tests/test_sweep.py && printf '\\n--- report ---\\n' && cat project/specs/reports/12.md && printf '\\n--- owned paths/status ---\\n' && git status --short -- src/harrier/sweep.py tests/test_hardening_1214_sweep.py project/specs/reports/12.md project/specs/reports/12.audit.md && printf '\\n--- acceptance/spec metadata search ---\\n' && rg -n \"Acceptance|Spec 12|test_12_|O38\" project/specs/reports/12.md tests/test_hardening_1214_sweep.py" in /home/caleb/Projects/Harrier-wt-1214
+project/specs/logs/12.audit1.log:665:/usr/bin/zsh -lc "sed -n '260,520p' src/harrier/sweep.py && printf '\\n--- global status ---\\n' && git status --short && printf '\\n--- related named test conventions/spec 12 source ---\\n' && rg -n \"Audit 1|Acceptance|Spec 12|O38\" project/specs tests/test_hardening_1214_sweep.py" in /home/caleb/Projects/Harrier-wt-1214
+project/specs/logs/12.audit1.log:798:project/specs/logs/13.audit1.log:79:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/13.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/12.audit1.log:801:project/specs/logs/13.audit1.prompt.md:67:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/13.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/12.audit1.log:805:project/specs/logs/12.audit1.log:77:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/12.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/12.audit1.log:807:project/specs/logs/12.audit1.log:88:/usr/bin/zsh -lc "sed -n '1,260p' src/harrier/sweep.py && printf '\\n--- hardening tests ---\\n' && sed -n '1,300p' tests/test_hardening_1214_sweep.py && printf '\\n--- existing sweep tests ---\\n' && sed -n '1,260p' tests/test_sweep.py && printf '\\n--- report ---\\n' && cat project/specs/reports/12.md && printf '\\n--- owned paths/status ---\\n' && git status --short -- src/harrier/sweep.py tests/test_hardening_1214_sweep.py project/specs/reports/12.md project/specs/reports/12.audit.md && printf '\\n--- acceptance/spec metadata search ---\\n' && rg -n \"Acceptance|Spec 12|test_12_|O38\" project/specs/reports/12.md tests/test_hardening_1214_sweep.py" in /home/caleb/Projects/Harrier-wt-1214
+project/specs/logs/12.audit1.log:813:project/specs/logs/12.audit1.log:665:/usr/bin/zsh -lc "sed -n '260,520p' src/harrier/sweep.py && printf '\\n--- global status ---\\n' && git status --short && printf '\\n--- related named test conventions/spec 12 source ---\\n' && rg -n \"Audit 1|Acceptance|Spec 12|O38\" project/specs tests/test_hardening_1214_sweep.py" in /home/caleb/Projects/Harrier-wt-1214
+project/specs/logs/12.audit1.log:815:project/specs/logs/12.audit1.prompt.md:65:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/12.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/12.audit1.log:825:project/specs/logs/10.audit1.prompt.md:96:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/10.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/12.audit1.log:826:project/specs/logs/10.audit1.prompt.md:102:Append a short `## Audit 1 (round started 2026-12-14 12:07)` section to `project/specs/reports/10.md` with the same verdict and changes, even when earlier audit sections exist. The audit file above is required in every case. Be strict: `clean` only when truly nothing is missing.
+project/specs/logs/12.audit1.log:830:project/specs/logs/12.audit2.prompt.md:65:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/12.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/12.audit1.log:833:project/specs/logs/10.audit1.log:108:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/10.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/12.audit1.log:834:project/specs/logs/10.audit1.log:114:Append a short `## Audit 1 (round started 2026-12-14 12:07)` section to `project/specs/reports/10.md` with the same verdict and changes, even when earlier audit sections exist. The audit file above is required in every case. Be strict: `clean` only when truly nothing is missing.
+project/specs/logs/12.audit1.log:835:project/specs/logs/10.audit1.log:898:## Audit 1 (round started 2026-12-14 12:00)
+project/specs/logs/12.audit1.log:836:project/specs/logs/11.audit1.prompt.md:69:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/11.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/12.audit1.log:839:project/specs/logs/12.audit2.log:78:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/12.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/12.audit1.log:846:project/specs/logs/11.audit1.log:81:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/11.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/12.audit2.prompt.md:65:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/12.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/13.audit1.log:79:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/13.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/12.audit1.prompt.md:65:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/12.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/10.run.log:46:# Spec 10 - adapter core: selector-free logs, bounded subprocess output, credential scrub
+project/specs/logs/10.run.log:104:I’ll inspect the specified adapter core and existing test conventions, then capture a baseline and implement only Spec 10’s allowed files.
+project/specs/logs/10.run.log:1799:Implemented Spec 10 in "'`src/harrier/adapters/__init__.py` with regressions in `tests/test_hardening_1214_core.py`.
+project/specs/logs/10.audit1.prompt.md:34:# Spec 10 - adapter core: selector-free logs, bounded subprocess output, credential scrub
+project/specs/logs/10.audit1.prompt.md:96:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/10.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/logs/10.audit1.prompt.md:98:Then write `project/specs/reports/10.audit.md` whose first line is exactly one of:
+project/specs/logs/10.run.prompt.md:34:# Spec 10 - adapter core: selector-free logs, bounded subprocess output, credential scrub
+project/specs/logs/13.audit1.prompt.md:67:This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/13.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+project/specs/10-adapter-core.md:1:# Spec 10 - adapter core: selector-free logs, bounded subprocess output, credential scrub
+
+exec
+/usr/bin/zsh -lc 'UV_CACHE_DIR=/tmp/harrier-uv-cache uv run --frozen pytest tests/test_hardening_1214_core.py tests/test_adapters.py tests/test_hardening.py tests/test_runner.py -q --tb=short -p no:cacheprovider' in /home/caleb/Projects/Harrier-wt-1214

@@ -1,0 +1,483 @@
+warning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to allow project configuration and MCP servers for this and future chats in the project, including MCP commands outside the sandbox. Explicitly untrusted projects must have their trust setting updated first.
+OpenAI Codex v0.177.4
+--------
+workdir: /home/caleb/Projects/Harrier-wt-1214
+model: gpt-6-luna
+provider: openai
+approval: on-request
+sandbox: workspace-write [workdir, /tmp, $TMPDIR]
+reasoning effort: medium
+reasoning summaries: none
+session id: 01a275ba-1be6-7a11-966b-94d6c57c64cb
+--------
+user
+# Standing rules for every Luna spec run
+
+You implement exactly one spec (below the divider) in the Harrier repository (this working
+directory), a Python OSINT MCP server. You run unattended; nobody can answer questions. When
+something is ambiguous choose the smaller, safer reading and record the choice in your report.
+
+## Hard limits
+- Other agents edit this same directory on other specs. Edit/create only the paths under
+  "Allowed files" plus your report `project/specs/reports/NN.md` (NN = your spec number; write a
+  `## Result` section starting with `done` or `partial`). Never touch other files.
+- Do not edit `docs/ROADMAP.md`, `README.md`, `pyproject.toml`, `uv.lock`, or `.github/`.
+- No network access, no new dependencies, no git commands that write.
+- Tests must use fakes only. Never run a real OSINT lookup (no sherlock/maigret/theHarvester/
+  PhoneInfoga/holehe runs, no real people, domains, emails or phone numbers). Use obviously fake
+  data: names like "Alex Example", domains ending `.example.test`, phone `+15550100`.
+- Never weaken, skip, xfail or delete an existing test. If an existing test fails because of your
+  change, fix your change (or, if the old behaviour is deliberately replaced by the spec, update
+  only that assertion and say so in the report).
+- Every fix needs a new test that FAILS on the old code. Put new tests in the file the spec names.
+- Do not start work that belongs to another spec.
+
+## Running tests
+`uv run --frozen pytest <paths> -q --tb=short -p no:cacheprovider`. Run focused tests while
+developing; run the complete suite once before finishing (take a baseline first; the suite is
+about 260 tests and takes ~40 s).
+
+## Style
+Python >=3.11, `from __future__ import annotations`, match neighbouring code, small functions,
+no speculative abstractions.
+
+
+---
+
+# Spec 12 - person_sweep skips the domain harvest for public mail providers (O38)
+
+Task: L12
+Depends: none
+Verify: tests/test_hardening_1214_sweep.py tests/test_sweep.py tests/test_investigate.py
+Requires: tests/test_hardening_1214_sweep.py
+
+Allowed files: `src/harrier/sweep.py`, `tests/test_hardening_1214_sweep.py` (new).
+Read first: `_person_sweep` in `src/harrier/sweep.py` and how `tests/test_sweep.py` fakes the
+adapters (follow that technique; no real tool runs).
+
+In `_person_sweep`, an `email` makes a `domain` job for the part after `@`. Add a module
+constant `PUBLIC_MAIL_DOMAINS` (frozenset: gmail.com, googlemail.com, outlook.com, hotmail.com,
+live.com, msn.com, yahoo.com, ymail.com, aol.com, icloud.com, me.com, proton.me,
+protonmail.com, gmx.com, mail.com, zoho.com). When the lower-cased, stripped domain is in it,
+do not add the `domain` job and append to `warnings`:
+`domain harvest skipped: <domain> is a public mail provider, not the person's own domain`.
+The `email` job still runs. Other domains, and an email with no `@`, behave as before (an
+email with no `@` still adds no domain job).
+Tests (fake adapters via monkeypatch, `permute=False`, never real tools): 
+1. `Alex@Example.test`-style own domain (`alex@home.example.test`) still creates a domain job.
+2. `alex.example@gmail.com` and `x@GMAIL.COM` create no domain job, the email job still runs, the
+   warning text is present.
+3. no email: no warning.
+Out of scope: investigate.py, adapters.
+
+
+---
+
+# Audit pass 2 of 5
+
+This spec was already implemented in this workspace. You are its auditor. Read the current files and `project/specs/reports/12.md`, then check the spec line by line: every Allowed file exists and is the only kind of file changed; every behaviour bullet and named signature is implemented as written; every numbered test exists (named `test_NN_*` where the spec asks) and really asserts what the spec says; every Acceptance line is true. Fix anything missing or wrong in the files this spec owns (never weaken, skip or delete a test). Other auditors may be working on other specs now: the same ownership rules apply. Run the focused tests.
+
+Then write `project/specs/reports/12.audit.md` whose first line is exactly one of:
+- `Verdict: clean` — you found nothing to change and the focused tests pass;
+- `Verdict: fixed` — you changed something in the spec's own code, tests or docs (list every change below). Writing this audit file and the report section is bookkeeping, never a change: if that is all you did, the verdict is `clean`;
+- `Verdict: blocked` — something cannot be fixed within this spec's files (say what).
+Append a short `## Audit 2 (round started 2026-12-14 12:00)` section to `project/specs/reports/12.md` with the same verdict and changes, even when earlier audit sections exist. The audit file above is required in every case. Be strict: `clean` only when truly nothing is missing.
+
+The previous audit pass reported:
+
+```
+Verdict: fixed
+
+Added `test_email_without_at_sign_has_no_domain_job` to cover the explicit
+no-`@` behavior. The existing implementation already handles public providers,
+keeps the email job, normalizes the provider domain for matching and warning
+text, and preserves owned-domain harvesting. The fake-adapter Spec 12 tests
+pass (4 tests). The requested three-file run stalled after 8 tests without
+completing. The working tree also contains edits in paths owned by other specs;
+this audit made changes only to the Spec 12 test and its reports.
+
+```
+
+codex
+I’ll check the implementation, its owned tests, and both reports against the spec, then run the focused test files. I’ll keep edits within Spec 12’s allowed paths.
+exec
+/usr/bin/zsh -lc "sed -n '1,260p' src/harrier/sweep.py && printf '\\n--- SPEC TESTS ---\\n' && sed -n '1,260p' tests/test_hardening_1214_sweep.py && printf '\\n--- REPORT ---\\n' && cat project/specs/reports/12.md && printf '\\n--- STATUS ---\\n' && git status --short" in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 379ms:
+"""`person_sweep` orchestrator (SS-05) — the integration seam.
+
+Wires the whole pipeline: generate ranked candidates → fan them out across the
+registered adapters under a concurrency cap → correlate for cross-source
+confidence → return a merged, tier-tagged result plus a per-source status
+report and the candidates used.
+
+Graceful degradation is the contract: if every adapter is ``unavailable`` the
+sweep returns an empty ``findings`` list with all ``sources[]`` marked
+``unavailable`` — never an exception, never a silent-empty with no explanation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+from harrier import assist
+from harrier import candidates as candidates_mod
+from harrier import tradecraft
+from harrier.adapters import AdapterResult
+from harrier.adapters import domain as domain_mod
+from harrier.adapters import email as email_mod
+from harrier.adapters import people_search as people_mod
+from harrier.adapters import phone as phone_mod
+from harrier.adapters import username as username_mod
+from harrier.correlate import correlate
+from harrier.distinct import distinctiveness
+from harrier.runner import run_jobs_sync
+from harrier.schema import Finding
+from harrier.verify import verify_findings
+
+# Candidate budget per depth level (keeps the fan-out bounded).
+_BUDGET = {"quick": 8, "deep": 25}
+PUBLIC_MAIL_DOMAINS = frozenset({
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
+    "msn.com", "yahoo.com", "ymail.com", "aol.com", "icloud.com", "me.com",
+    "proton.me", "protonmail.com", "gmx.com", "mail.com", "zoho.com",
+})
+
+# Username existence hits below this distinctiveness are generic noise (a common
+# handle being "taken" is near-zero identity evidence) and are suppressed from
+# findings — reported as a count so nothing vanishes silently.
+_MIN_DISTINCTIVENESS = 0.5
+_EXISTENCE_TOOLS = {"sherlock", "maigret"}
+
+
+def _gate_by_distinctiveness(
+    findings: list[Finding], anchor_surnames: list[str]
+) -> tuple[list[Finding], int]:
+    """Surface distinctive leads; suppress generic existence-only noise.
+
+    Only single-source username *existence* hits are gated — cross-source
+    ``high`` findings, blocked/manual items, and non-username findings pass
+    through untouched. A distinctive existence hit is capped at ``medium`` (an
+    unverified lead), never ``high``; that is reserved for corroboration.
+    """
+    kept: list[Finding] = []
+    suppressed = 0
+    for f in findings:
+        # Always attach the distinctiveness prior to any existence-tool finding —
+        # even a cross-source "high" one — so the identity signal is never lost.
+        if f.source_tool in _EXISTENCE_TOOLS and f.selector:
+            f.distinctiveness = round(distinctiveness(f.selector, anchor_surnames), 2)
+        gate = (
+            f.source_tool in _EXISTENCE_TOOLS
+            and f.tier == "free"
+            and f.confidence != "high"
+        )
+        if not gate:
+            kept.append(f)
+            continue
+        d = f.distinctiveness if f.distinctiveness is not None else \
+            distinctiveness(f.selector or "", anchor_surnames)
+        if d < _MIN_DISTINCTIVENESS:
+            suppressed += 1
+            continue
+        f.confidence = "medium" if d >= 0.6 else "low"
+        kept.append(f)
+    return kept, suppressed
+
+
+def _split_name(name: str) -> tuple[str, str]:
+    parts = (name or "").split()
+    if not parts:
+        return "", ""
+    if len(parts) == 1:
+        return parts[0], ""
+    return parts[0], parts[-1]
+
+
+def _normalize(tool: str, result: Any) -> tuple[str, str, list[Finding]]:
+    """Coerce any adapter return into ``(tool, status, findings)``."""
+    # A genuine timeout is honest degradation, not a code error — classify it as
+    # such rather than lumping it in with "error" (nested-timeout misclassification).
+    if isinstance(result, (asyncio.TimeoutError, TimeoutError)):
+        return tool, "timeout", []
+    if isinstance(result, Exception):
+        return tool, "error", []
+    if isinstance(result, AdapterResult):
+        return tool, result.status, list(result)
+    if isinstance(result, dict):  # people_search shape
+        return tool, result.get("status", "unknown"), list(result.get("findings", []))
+    if isinstance(result, (list, tuple)):
+        return tool, "ok", list(result)
+    return tool, "unknown", []
+
+
+_MAX_REASONS_PER_TOOL = 3
+
+# Stdio MCP: stdout is the protocol channel, so diagnostics go through logging
+# (stderr) only — never print().
+log = logging.getLogger("harrier.sweep")
+
+_HEALTHY = {"ok", "empty", "blocked"}
+
+
+def _log_degraded(rows: list[tuple[str, str, list[Finding]]],
+                  reasons: list[str | None]) -> None:
+    """Log one structured line per degraded job (tool, status, cause)."""
+    for (tool, status, _), why in zip(rows, reasons):
+        if status not in _HEALTHY:
+            log.warning("sweep job degraded tool=%s status=%s reason=%s",
+                        tool, status, why or "unspecified")
+
+
+def _reason(result: Any) -> str | None:
+    """Why a job degraded, in a form the calling agent can act on.
+
+    Exceptions keep their type (``TimeoutError``, ``KeyError: 'x'``) instead of
+    collapsing to a bare ``"error"``; adapter results pass their ``reason``.
+    """
+    if isinstance(result, (asyncio.TimeoutError, TimeoutError)):
+        return "job exceeded the runner time budget"
+    if isinstance(result, Exception):
+        msg = str(result).strip()
+        name = type(result).__name__
+        return f"{name}: {msg[:300]}" if msg else name
+    if isinstance(result, AdapterResult):
+        return result.reason
+    if isinstance(result, dict):
+        r = result.get("reason")
+        return r if isinstance(r, str) else None
+    return None
+
+
+def _merge_sources(rows: list[tuple[str, str, list[Finding]]],
+                   reasons: list[str | None] | None = None) -> list[dict]:
+    """Aggregate per-tool status + finding counts for the ``sources[]`` report.
+
+    When ``reasons`` (parallel to ``rows``) is given, each tool entry gains a
+    ``reasons`` list of up to a few distinct degradation causes, so the agent
+    sees *why* a source came back empty/error/unavailable.
+    """
+    agg: dict[str, dict] = {}
+    reasons = reasons or [None] * len(rows)
+    for (tool, status, findings), why in zip(rows, reasons):
+        entry = agg.setdefault(tool, {"tool": tool, "status": status, "count": 0})
+        entry["count"] += len(findings)
+        if why:
+            bucket = entry.setdefault("reasons", [])
+            if why not in bucket and len(bucket) < _MAX_REASONS_PER_TOOL:
+                bucket.append(why)
+        # Prefer a positive/informative status if any job for the tool got one.
+        rank = {"ok": 3, "empty": 2, "blocked": 1}
+        if rank.get(status, 0) > rank.get(entry["status"], 0):
+            entry["status"] = status
+    return list(agg.values())
+
+
+def person_sweep(name: str, *args, **kwargs) -> dict:
+    """Run a full multi-source sweep for a person (see :func:`_person_sweep`).
+
+    Enforces the never-raises contract at the boundary: an unexpected exception
+    in any stage (correlate / verify / tradecraft) returns a well-formed, empty
+    result whose ``error`` and ``sources[]`` say what failed, instead of
+    crashing the MCP tool call.
+    """
+    if not isinstance(name, str) or not name.strip():
+        # Nothing to search for: don't run jobs or build links for "".
+        return {"findings": [], "candidates": [], "suppressed": 0, "verify": None,
+                "manual_assist": [], "warnings": [], "next_steps": [],
+                "error": "empty name",
+                "sources": [{"tool": "person_sweep", "status": "error",
+                             "count": 0, "reasons": ["empty name"]}]}
+    try:
+        return _person_sweep(name, *args, **kwargs)
+    except Exception as exc:  # noqa: BLE001 — boundary guard
+        log.exception("person_sweep failed")
+        why = _reason(exc)
+        try:
+            links = assist.manual_assist_links(
+                name, city=kwargs.get("city"), state=kwargs.get("state"),
+                maiden=kwargs.get("maiden"), married=kwargs.get("married"))
+        except Exception:  # noqa: BLE001
+            links = []
+        return {
+            "findings": [],
+            "sources": [{"tool": "person_sweep", "status": "error", "count": 0,
+                         "reasons": [why]}],
+            "candidates": [],
+            "suppressed": 0,
+            "verify": None,
+            "manual_assist": links,
+            "next_steps": [],
+            "error": f"person_sweep internal error: {why}",
+        }
+
+
+def _person_sweep(
+    name: str,
+    city: str | None = None,
+    state: str | None = None,
+    maiden: str | None = None,
+    married: str | None = None,
+    nicknames: list[str] | None = None,
+    email: str | None = None,
+    phone: str | None = None,
+    permute: bool = True,
+    depth: str = "quick",
+    consent: bool = False,
+    verify: bool = False,
+    engine: str = "sherlock",
+    max_concurrency: int = 5,
+) -> dict:
+    """Run a full multi-source sweep for a person.
+
+    Returns ``{"findings": [Finding...], "sources": [{tool,status,count}...],
+    "candidates": [str...]}``. Never raises.
+    """
+    nicknames = nicknames or []
+    first, last = _split_name(name)
+    warnings: list[str] = []
+    if depth not in _BUDGET:
+        warnings.append(f"unknown depth {depth!r}; used 'quick' "
+                        f"(valid: {', '.join(sorted(_BUDGET))})")
+    budget = _BUDGET.get(depth, _BUDGET["quick"])
+    anchor_surnames = [s for s in (last, maiden, married) if s]
+
+    # 1) Candidate permutations. Generate a generous pool, then rank by
+    #    DISTINCTIVENESS and keep the top `budget` — so rare, identity-bearing
+    #    maiden-name handles (amandawademan) are actually swept instead of being
+    #    truncated behind common-shape handles (amanda.bennett) that the plain
+    #    likelihood ordering puts first.
+    cands: list[str] = []
+    if permute and first and last:
+        pool = candidates_mod.generate_candidates(
+            first, last, maiden=maiden, married=married, nicknames=nicknames,
+            max=max(budget * 3, 24),
+        )
+        pool.sort(key=lambda c: distinctiveness(c, anchor_surnames), reverse=True)
+        cands = pool[:budget]
+
+    # 2) Build the job list (tool, zero-arg callable).
+    jobs: list[tuple[str, Any]] = []
+    for c in cands:
+        jobs.append(("username", (lambda c=c: username_mod.run(c, engine=engine))))
+    if email:
+        jobs.append(("email", (lambda: email_mod.run(email))))
+
+--- SPEC TESTS ---
+"""Spec 12 regressions for public email provider domain harvests."""
+
+from __future__ import annotations
+
+from harrier import sweep
+from harrier.adapters import AdapterResult
+
+
+def _capture_sweep(monkeypatch, email=None):
+    calls = []
+
+    def email_run(value):
+        calls.append(("email", value))
+        return AdapterResult(status="empty", tool="email")
+
+    def domain_run(value):
+        calls.append(("domain", value))
+        return AdapterResult(status="empty", tool="domain")
+
+    def people_run(*args, **kwargs):
+        return {"findings": [], "status": "blocked"}
+
+    def run_jobs(jobs, **kwargs):
+        return [(tool, job()) for tool, job in jobs]
+
+    monkeypatch.setattr(sweep.email_mod, "run", email_run)
+    monkeypatch.setattr(sweep.domain_mod, "run", domain_run)
+    monkeypatch.setattr(sweep.people_mod, "run", people_run)
+    monkeypatch.setattr(sweep, "run_jobs_sync", run_jobs)
+    result = sweep.person_sweep("Alex Example", email=email, permute=False)
+    return result, calls
+
+
+def test_own_email_domain_is_harvested(monkeypatch):
+    result, calls = _capture_sweep(monkeypatch, "alex@home.example.test")
+
+    assert ("email", "alex@home.example.test") in calls
+    assert ("domain", "home.example.test") in calls
+    assert not result["warnings"]
+
+
+def test_public_email_domains_skip_harvest_but_run_email(monkeypatch):
+    for address, domain in (("alex.example@gmail.com", "gmail.com"),
+                            ("x@GMAIL.COM", "gmail.com")):
+        result, calls = _capture_sweep(monkeypatch, address)
+
+        assert ("email", address) in calls
+        assert not any(tool == "domain" for tool, _ in calls)
+        assert (
+            f"domain harvest skipped: {domain} is a public mail provider, "
+            "not the person's own domain"
+        ) in result["warnings"]
+
+
+def test_missing_email_has_no_domain_warning(monkeypatch):
+    result, calls = _capture_sweep(monkeypatch)
+
+    assert not calls
+    assert not result["warnings"]
+
+
+def test_email_without_at_sign_has_no_domain_job(monkeypatch):
+    result, calls = _capture_sweep(monkeypatch, "alex-example")
+
+    assert ("email", "alex-example") in calls
+    assert not any(tool == "domain" for tool, _ in calls)
+    assert not result["warnings"]
+
+--- REPORT ---
+## Result
+done
+
+Added `PUBLIC_MAIL_DOMAINS` and changed `_person_sweep` to normalize the email
+domain with lowercase and surrounding whitespace stripped. Public mail domains
+still run the email adapter, skip the domain adapter, and add the requested
+warning. Other domains retain domain harvesting; emails without `@` still add
+no domain job.
+
+Added fake-only regression tests for an owned domain, both requested Gmail
+spellings, and missing email. The new test helper executes only monkeypatched
+adapters and a synchronous fake job runner.
+
+Verification: `UV_CACHE_DIR=/tmp/harrier-uv-cache uv run --frozen pytest
+tests/test_hardening_1214_sweep.py -q --tb=short -p no:cacheprovider` passed
+(3 tests). The requested three-file run stalled after 8 tests without reporting
+the blocked test; the full-suite baseline and post-change run likewise produced
+no completion before interruption. The new tests themselves pass. `uv` needs a
+temporary cache because its default cache directory is read-only.
+
+## Audit 1 (round started 2026-12-14 12:00)
+Verdict: fixed
+
+Added a regression test confirming an email without `@` still runs the email
+job without creating a domain job or warning. The sweep implementation already
+matches the public-provider behavior. The focused Spec 12 test file passes (4
+tests). The requested three-file run stalled after 8 tests without completing.
+
+--- STATUS ---
+ M src/harrier/adapters/__init__.py
+ M src/harrier/adapters/domain.py
+ M src/harrier/sweep.py
+ M src/harrier/verify.py
+?? project/
+?? tests/test_hardening_1214_core.py
+?? tests/test_hardening_1214_domain.py
+?? tests/test_hardening_1214_render.py
+?? tests/test_hardening_1214_sweep.py
+
+exec
+/usr/bin/zsh -lc "sed -n '260,410p' src/harrier/sweep.py && git diff -- src/harrier/sweep.py tests/test_hardening_1214_sweep.py && UV_CACHE_DIR=/tmp/harrier-uv-cache uv run --frozen pytest tests/test_hardening_1214_sweep.py tests/test_sweep.py tests/test_investigate.py -q --tb=short -p no:cacheprovider" in /home/caleb/Projects/Harrier-wt-1214
+codex
+The implementation and four fake adapter tests cover the requested cases, including the no-`@` edge case from the prior audit. The three-file focused run is still running; I’ll wait for its result before recording this audit.
+turn interrupted
+2026-12-14T18:06:58.623759Z ERROR codex_core::session: failed to record rollout items: thread 01a275ba-1be6-7a11-966b-94d6c57c64cb not found
+tokens used
+7,855

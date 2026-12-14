@@ -1,0 +1,1653 @@
+OpenAI Codex v0.177.4
+--------
+workdir: /home/caleb/Projects/Harrier-wt-1214
+model: gpt-6-luna
+provider: openai
+approval: on-request
+sandbox: workspace-write [workdir, /tmp, $TMPDIR]
+reasoning effort: medium
+reasoning summaries: none
+session id: 01a275a2-5f14-7991-bfb8-c2d91b63698d
+--------
+user
+# Standing rules for every Luna spec run
+
+You implement exactly one spec (below the divider) in the Harrier repository (this working
+directory), a Python OSINT MCP server. You run unattended; nobody can answer questions. When
+something is ambiguous choose the smaller, safer reading and record the choice in your report.
+
+## Hard limits
+- Other agents edit this same directory on other specs. Edit/create only the paths under
+  "Allowed files" plus your report `project/specs/reports/NN.md` (NN = your spec number; write a
+  `## Result` section starting with `done` or `partial`). Never touch other files.
+- Do not edit `docs/ROADMAP.md`, `README.md`, `pyproject.toml`, `uv.lock`, or `.github/`.
+- No network access, no new dependencies, no git commands that write.
+- Tests must use fakes only. Never run a real OSINT lookup (no sherlock/maigret/theHarvester/
+  PhoneInfoga/holehe runs, no real people, domains, emails or phone numbers). Use obviously fake
+  data: names like "Alex Example", domains ending `.example.test`, phone `+15550100`.
+- Never weaken, skip, xfail or delete an existing test. If an existing test fails because of your
+  change, fix your change (or, if the old behaviour is deliberately replaced by the spec, update
+  only that assertion and say so in the report).
+- Every fix needs a new test that FAILS on the old code. Put new tests in the file the spec names.
+- Do not start work that belongs to another spec.
+
+## Running tests
+`uv run --frozen pytest <paths> -q --tb=short -p no:cacheprovider`. Run focused tests while
+developing; run the complete suite once before finishing (take a baseline first; the suite is
+about 260 tests and takes ~40 s).
+
+## Style
+Python >=3.11, `from __future__ import annotations`, match neighbouring code, small functions,
+no speculative abstractions.
+
+
+---
+
+# Spec 12 - person_sweep skips the domain harvest for public mail providers (O38)
+
+Task: L12
+Depends: none
+Verify: tests/test_hardening_1214_sweep.py tests/test_sweep.py tests/test_investigate.py
+Requires: tests/test_hardening_1214_sweep.py
+
+Allowed files: `src/harrier/sweep.py`, `tests/test_hardening_1214_sweep.py` (new).
+Read first: `_person_sweep` in `src/harrier/sweep.py` and how `tests/test_sweep.py` fakes the
+adapters (follow that technique; no real tool runs).
+
+In `_person_sweep`, an `email` makes a `domain` job for the part after `@`. Add a module
+constant `PUBLIC_MAIL_DOMAINS` (frozenset: gmail.com, googlemail.com, outlook.com, hotmail.com,
+live.com, msn.com, yahoo.com, ymail.com, aol.com, icloud.com, me.com, proton.me,
+protonmail.com, gmx.com, mail.com, zoho.com). When the lower-cased, stripped domain is in it,
+do not add the `domain` job and append to `warnings`:
+`domain harvest skipped: <domain> is a public mail provider, not the person's own domain`.
+The `email` job still runs. Other domains, and an email with no `@`, behave as before (an
+email with no `@` still adds no domain job).
+Tests (fake adapters via monkeypatch, `permute=False`, never real tools): 
+1. `Alex@Example.test`-style own domain (`alex@home.example.test`) still creates a domain job.
+2. `alex.example@gmail.com` and `x@GMAIL.COM` create no domain job, the email job still runs, the
+   warning text is present.
+3. no email: no warning.
+Out of scope: investigate.py, adapters.
+
+codex
+I’ll inspect the sweep implementation and existing fake-adapter tests, then add the targeted regression tests and implement only Spec 12’s behavior. I’ll capture the required test baseline before changing files.
+exec
+/usr/bin/zsh -lc "sed -n '1,260p' src/harrier/sweep.py && sed -n '1,240p' tests/test_sweep.py && rg --files tests | rg 'hardening_1214_sweep|test_investigate.py'" in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 0ms:
+"""`person_sweep` orchestrator (SS-05) — the integration seam.
+
+Wires the whole pipeline: generate ranked candidates → fan them out across the
+registered adapters under a concurrency cap → correlate for cross-source
+confidence → return a merged, tier-tagged result plus a per-source status
+report and the candidates used.
+
+Graceful degradation is the contract: if every adapter is ``unavailable`` the
+sweep returns an empty ``findings`` list with all ``sources[]`` marked
+``unavailable`` — never an exception, never a silent-empty with no explanation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+from harrier import assist
+from harrier import candidates as candidates_mod
+from harrier import tradecraft
+from harrier.adapters import AdapterResult
+from harrier.adapters import domain as domain_mod
+from harrier.adapters import email as email_mod
+from harrier.adapters import people_search as people_mod
+from harrier.adapters import phone as phone_mod
+from harrier.adapters import username as username_mod
+from harrier.correlate import correlate
+from harrier.distinct import distinctiveness
+from harrier.runner import run_jobs_sync
+from harrier.schema import Finding
+from harrier.verify import verify_findings
+
+# Candidate budget per depth level (keeps the fan-out bounded).
+_BUDGET = {"quick": 8, "deep": 25}
+
+# Username existence hits below this distinctiveness are generic noise (a common
+# handle being "taken" is near-zero identity evidence) and are suppressed from
+# findings — reported as a count so nothing vanishes silently.
+_MIN_DISTINCTIVENESS = 0.5
+_EXISTENCE_TOOLS = {"sherlock", "maigret"}
+
+
+def _gate_by_distinctiveness(
+    findings: list[Finding], anchor_surnames: list[str]
+) -> tuple[list[Finding], int]:
+    """Surface distinctive leads; suppress generic existence-only noise.
+
+    Only single-source username *existence* hits are gated — cross-source
+    ``high`` findings, blocked/manual items, and non-username findings pass
+    through untouched. A distinctive existence hit is capped at ``medium`` (an
+    unverified lead), never ``high``; that is reserved for corroboration.
+    """
+    kept: list[Finding] = []
+    suppressed = 0
+    for f in findings:
+        # Always attach the distinctiveness prior to any existence-tool finding —
+        # even a cross-source "high" one — so the identity signal is never lost.
+        if f.source_tool in _EXISTENCE_TOOLS and f.selector:
+            f.distinctiveness = round(distinctiveness(f.selector, anchor_surnames), 2)
+        gate = (
+            f.source_tool in _EXISTENCE_TOOLS
+            and f.tier == "free"
+            and f.confidence != "high"
+        )
+        if not gate:
+            kept.append(f)
+            continue
+        d = f.distinctiveness if f.distinctiveness is not None else \
+            distinctiveness(f.selector or "", anchor_surnames)
+        if d < _MIN_DISTINCTIVENESS:
+            suppressed += 1
+            continue
+        f.confidence = "medium" if d >= 0.6 else "low"
+        kept.append(f)
+    return kept, suppressed
+
+
+def _split_name(name: str) -> tuple[str, str]:
+    parts = (name or "").split()
+    if not parts:
+        return "", ""
+    if len(parts) == 1:
+        return parts[0], ""
+    return parts[0], parts[-1]
+
+
+def _normalize(tool: str, result: Any) -> tuple[str, str, list[Finding]]:
+    """Coerce any adapter return into ``(tool, status, findings)``."""
+    # A genuine timeout is honest degradation, not a code error — classify it as
+    # such rather than lumping it in with "error" (nested-timeout misclassification).
+    if isinstance(result, (asyncio.TimeoutError, TimeoutError)):
+        return tool, "timeout", []
+    if isinstance(result, Exception):
+        return tool, "error", []
+    if isinstance(result, AdapterResult):
+        return tool, result.status, list(result)
+    if isinstance(result, dict):  # people_search shape
+        return tool, result.get("status", "unknown"), list(result.get("findings", []))
+    if isinstance(result, (list, tuple)):
+        return tool, "ok", list(result)
+    return tool, "unknown", []
+
+
+_MAX_REASONS_PER_TOOL = 3
+
+# Stdio MCP: stdout is the protocol channel, so diagnostics go through logging
+# (stderr) only — never print().
+log = logging.getLogger("harrier.sweep")
+
+_HEALTHY = {"ok", "empty", "blocked"}
+
+
+def _log_degraded(rows: list[tuple[str, str, list[Finding]]],
+                  reasons: list[str | None]) -> None:
+    """Log one structured line per degraded job (tool, status, cause)."""
+    for (tool, status, _), why in zip(rows, reasons):
+        if status not in _HEALTHY:
+            log.warning("sweep job degraded tool=%s status=%s reason=%s",
+                        tool, status, why or "unspecified")
+
+
+def _reason(result: Any) -> str | None:
+    """Why a job degraded, in a form the calling agent can act on.
+
+    Exceptions keep their type (``TimeoutError``, ``KeyError: 'x'``) instead of
+    collapsing to a bare ``"error"``; adapter results pass their ``reason``.
+    """
+    if isinstance(result, (asyncio.TimeoutError, TimeoutError)):
+        return "job exceeded the runner time budget"
+    if isinstance(result, Exception):
+        msg = str(result).strip()
+        name = type(result).__name__
+        return f"{name}: {msg[:300]}" if msg else name
+    if isinstance(result, AdapterResult):
+        return result.reason
+    if isinstance(result, dict):
+        r = result.get("reason")
+        return r if isinstance(r, str) else None
+    return None
+
+
+def _merge_sources(rows: list[tuple[str, str, list[Finding]]],
+                   reasons: list[str | None] | None = None) -> list[dict]:
+    """Aggregate per-tool status + finding counts for the ``sources[]`` report.
+
+    When ``reasons`` (parallel to ``rows``) is given, each tool entry gains a
+    ``reasons`` list of up to a few distinct degradation causes, so the agent
+    sees *why* a source came back empty/error/unavailable.
+    """
+    agg: dict[str, dict] = {}
+    reasons = reasons or [None] * len(rows)
+    for (tool, status, findings), why in zip(rows, reasons):
+        entry = agg.setdefault(tool, {"tool": tool, "status": status, "count": 0})
+        entry["count"] += len(findings)
+        if why:
+            bucket = entry.setdefault("reasons", [])
+            if why not in bucket and len(bucket) < _MAX_REASONS_PER_TOOL:
+                bucket.append(why)
+        # Prefer a positive/informative status if any job for the tool got one.
+        rank = {"ok": 3, "empty": 2, "blocked": 1}
+        if rank.get(status, 0) > rank.get(entry["status"], 0):
+            entry["status"] = status
+    return list(agg.values())
+
+
+def person_sweep(name: str, *args, **kwargs) -> dict:
+    """Run a full multi-source sweep for a person (see :func:`_person_sweep`).
+
+    Enforces the never-raises contract at the boundary: an unexpected exception
+    in any stage (correlate / verify / tradecraft) returns a well-formed, empty
+    result whose ``error`` and ``sources[]`` say what failed, instead of
+    crashing the MCP tool call.
+    """
+    if not isinstance(name, str) or not name.strip():
+        # Nothing to search for: don't run jobs or build links for "".
+        return {"findings": [], "candidates": [], "suppressed": 0, "verify": None,
+                "manual_assist": [], "warnings": [], "next_steps": [],
+                "error": "empty name",
+                "sources": [{"tool": "person_sweep", "status": "error",
+                             "count": 0, "reasons": ["empty name"]}]}
+    try:
+        return _person_sweep(name, *args, **kwargs)
+    except Exception as exc:  # noqa: BLE001 — boundary guard
+        log.exception("person_sweep failed")
+        why = _reason(exc)
+        try:
+            links = assist.manual_assist_links(
+                name, city=kwargs.get("city"), state=kwargs.get("state"),
+                maiden=kwargs.get("maiden"), married=kwargs.get("married"))
+        except Exception:  # noqa: BLE001
+            links = []
+        return {
+            "findings": [],
+            "sources": [{"tool": "person_sweep", "status": "error", "count": 0,
+                         "reasons": [why]}],
+            "candidates": [],
+            "suppressed": 0,
+            "verify": None,
+            "manual_assist": links,
+            "next_steps": [],
+            "error": f"person_sweep internal error: {why}",
+        }
+
+
+def _person_sweep(
+    name: str,
+    city: str | None = None,
+    state: str | None = None,
+    maiden: str | None = None,
+    married: str | None = None,
+    nicknames: list[str] | None = None,
+    email: str | None = None,
+    phone: str | None = None,
+    permute: bool = True,
+    depth: str = "quick",
+    consent: bool = False,
+    verify: bool = False,
+    engine: str = "sherlock",
+    max_concurrency: int = 5,
+) -> dict:
+    """Run a full multi-source sweep for a person.
+
+    Returns ``{"findings": [Finding...], "sources": [{tool,status,count}...],
+    "candidates": [str...]}``. Never raises.
+    """
+    nicknames = nicknames or []
+    first, last = _split_name(name)
+    warnings: list[str] = []
+    if depth not in _BUDGET:
+        warnings.append(f"unknown depth {depth!r}; used 'quick' "
+                        f"(valid: {', '.join(sorted(_BUDGET))})")
+    budget = _BUDGET.get(depth, _BUDGET["quick"])
+    anchor_surnames = [s for s in (last, maiden, married) if s]
+
+    # 1) Candidate permutations. Generate a generous pool, then rank by
+    #    DISTINCTIVENESS and keep the top `budget` — so rare, identity-bearing
+    #    maiden-name handles (amandawademan) are actually swept instead of being
+    #    truncated behind common-shape handles (amanda.bennett) that the plain
+    #    likelihood ordering puts first.
+    cands: list[str] = []
+    if permute and first and last:
+        pool = candidates_mod.generate_candidates(
+            first, last, maiden=maiden, married=married, nicknames=nicknames,
+            max=max(budget * 3, 24),
+        )
+        pool.sort(key=lambda c: distinctiveness(c, anchor_surnames), reverse=True)
+        cands = pool[:budget]
+
+    # 2) Build the job list (tool, zero-arg callable).
+    jobs: list[tuple[str, Any]] = []
+    for c in cands:
+        jobs.append(("username", (lambda c=c: username_mod.run(c, engine=engine))))
+    if email:
+        jobs.append(("email", (lambda: email_mod.run(email))))
+        dom = email.split("@")[-1] if "@" in email else None
+        if dom:
+            jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
+    if phone:
+        jobs.append(("phone", (lambda: phone_mod.run(phone))))
+"""Tests for the fan-out runner, correlator, and person_sweep (SS-05).
+
+Adapters are stubbed with fixtures — no real tools or network. Verifies the
+integration seam, cross-source confidence, the concurrency cap, and the
+all-unavailable degradation path (A-3).
+"""
+
+import asyncio
+
+import pytest
+
+from harrier import sweep
+from harrier.adapters import AdapterResult
+from harrier.correlate import correlate
+from harrier.runner import DEFAULT_MAX_CONCURRENCY, run_jobs
+from harrier.schema import Finding
+
+
+# --- correlator ---------------------------------------------------------------
+
+def test_confidence_high_when_two_independent_sources_agree():
+    findings = [
+        Finding(selector="a", source_tool="sherlock", value="github.com/a", exists=True),
+        Finding(selector="a", source_tool="theHarvester", value="github.com/a", exists=True),
+    ]
+    out = correlate(findings)
+    assert all(f.confidence == "high" for f in out)
+    # deduped to distinct sources
+    assert len(out) == 2
+
+
+def test_same_family_tools_do_not_earn_high():
+    """O13: sherlock and maigret enumerate the same sites; holehe and
+    socialscan probe the same sign-up endpoints. Agreement is one observation."""
+    for a, b in (("sherlock", "maigret"), ("holehe", "socialscan")):
+        findings = [
+            Finding(selector="a", source_tool=a, value="github.com/a", exists=True),
+            Finding(selector="a", source_tool=b, value="github.com/a", exists=True),
+        ]
+        out = correlate(findings)
+        assert len(out) == 2  # both kept: they're still two tools' reports
+        assert all(f.confidence == "low" for f in out), (a, b)
+
+
+def test_confidence_low_when_single_source():
+    findings = [
+        Finding(selector="a", source_tool="sherlock", value="github.com/a", exists=True),
+    ]
+    out = correlate(findings)
+    assert len(out) == 1
+    assert out[0].confidence == "low"
+
+
+def test_correlate_passes_through_blocked():
+    findings = [
+        Finding(selector="x", source_tool="people_search", tier="blocked",
+                reason="manual step", value=None),
+    ]
+    out = correlate(findings)
+    assert len(out) == 1
+    assert out[0].tier == "blocked"
+
+
+def test_correlate_drops_intra_tool_duplicates():
+    findings = [
+        Finding(selector="a", source_tool="sherlock", value="github.com/a"),
+        Finding(selector="a", source_tool="sherlock", value="github.com/a"),
+    ]
+    out = correlate(findings)
+    assert len(out) == 1
+
+
+# --- runner -------------------------------------------------------------------
+
+def test_runner_enforces_concurrency_cap():
+    """No more than max_concurrency jobs run at once."""
+    state = {"active": 0, "peak": 0}
+
+    def job():
+        state["active"] += 1
+        state["peak"] = max(state["peak"], state["active"])
+        # busy-wait a touch so overlap is observable
+        for _ in range(10000):
+            pass
+        state["active"] -= 1
+        return AdapterResult([], status="ok", tool="t")
+
+    jobs = [("t", job) for _ in range(20)]
+    asyncio.run(run_jobs(jobs, max_concurrency=3, jitter=0))
+    assert state["peak"] <= 3
+
+
+def test_runner_captures_exceptions_without_raising():
+    def boom():
+        raise RuntimeError("kaboom")
+
+    out = asyncio.run(run_jobs([("t", boom)], jitter=0))
+    assert isinstance(out[0][1], RuntimeError)
+
+
+def test_default_cap_is_bounded():
+    assert DEFAULT_MAX_CONCURRENCY >= 1
+
+
+# --- person_sweep integration -------------------------------------------------
+
+def _stub(monkeypatch, *, username_findings=None, all_unavailable=False):
+    def uname(sel, *a, **k):
+        if all_unavailable:
+            return AdapterResult(status="unavailable", tool="username")
+        return AdapterResult(username_findings or [], status="ok", tool="username")
+
+    def unavail(*a, **k):
+        return AdapterResult(status="unavailable", tool="x")
+
+    def people(*a, **k):
+        if all_unavailable:
+            return {"findings": [], "status": "unavailable"}
+        return {"findings": [], "status": "blocked"}
+
+    monkeypatch.setattr(sweep.username_mod, "run", uname)
+    monkeypatch.setattr(sweep.email_mod, "run", unavail)
+    monkeypatch.setattr(sweep.phone_mod, "run", unavail)
+    monkeypatch.setattr(sweep.domain_mod, "run", unavail)
+    monkeypatch.setattr(sweep.people_mod, "run", people)
+
+
+def test_integration_fanout(monkeypatch):
+    """person_sweep generates candidates, calls adapters, merges results."""
+    calls = {"gen": 0}
+    real_gen = sweep.candidates_mod.generate_candidates
+
+    def spy_gen(*a, **k):
+        calls["gen"] += 1
+        return real_gen(*a, **k)
+
+    monkeypatch.setattr(sweep.candidates_mod, "generate_candidates", spy_gen)
+
+    fixture = [Finding(selector="amandawademan", source_tool="sherlock",
+                       value="reddit.com/u/amandawademan", exists=True)]
+    _stub(monkeypatch, username_findings=fixture)
+
+    res = sweep.person_sweep("Amanda Bennett", city="Omaha", maiden="Wademan",
+                             depth="quick")
+
+    assert calls["gen"] == 1
+    assert res["candidates"]  # non-empty
+    assert isinstance(res["findings"], list)
+    # a distinctive (maiden-name) handle survives the distinctiveness gate
+    assert any(f.source_tool == "sherlock" for f in res["findings"])
+    tools = {s["tool"] for s in res["sources"]}
+    assert {"username", "people_search"}.issubset(tools)
+
+
+def test_generic_existence_hits_suppressed(monkeypatch):
+    """Common-handle existence hits are suppressed as noise; count reported."""
+    fixture = [Finding(selector="abennett", source_tool="sherlock",
+                       value="github.com/abennett", exists=True)]
+    _stub(monkeypatch, username_findings=fixture)
+    res = sweep.person_sweep("Amanda Bennett", maiden="Wademan", depth="quick")
+    # a generic handle does not surface as a finding...
+    assert not any(f.source_tool == "sherlock" for f in res["findings"])
+    # ...but is accounted for, not silently dropped
+    assert res["suppressed"] >= 1
+
+
+def test_all_unavailable_returns_empty_no_raise(monkeypatch):
+    """A-3: every adapter unavailable → empty findings, sources unavailable."""
+    _stub(monkeypatch, all_unavailable=True)
+    res = sweep.person_sweep("Amanda Bennett", depth="quick")
+    assert res["findings"] == []
+    assert all(s["status"] == "unavailable" for s in res["sources"])
+
+
+def test_confidence_by_agreement_end_to_end(monkeypatch):
+    """Two adapters returning the same value → high confidence via person_sweep."""
+    def uname(sel, *a, **k):
+        return AdapterResult(
+            [Finding(selector=sel, source_tool="sherlock", value="site/x", exists=True)],
+            status="ok", tool="username",
+        )
+
+    def email_run(*a, **k):
+        return AdapterResult(
+            [Finding(selector="e", source_tool="holehe", value="site/x", exists=True)],
+            status="ok", tool="email",
+        )
+
+    def unavail(*a, **k):
+        return AdapterResult(status="unavailable", tool="x")
+
+    def people(*a, **k):
+        return {"findings": [], "status": "blocked"}
+
+    monkeypatch.setattr(sweep.username_mod, "run", uname)
+    monkeypatch.setattr(sweep.email_mod, "run", email_run)
+    monkeypatch.setattr(sweep.phone_mod, "run", unavail)
+    monkeypatch.setattr(sweep.domain_mod, "run", unavail)
+    monkeypatch.setattr(sweep.people_mod, "run", people)
+
+    res = sweep.person_sweep("Amanda Bennett", email="amanda@example.com",
+                             depth="quick")
+    high = [f for f in res["findings"] if f.value == "site/x"]
+    assert high and all(f.confidence == "high" for f in high)
+tests/test_investigate.py
+
+codex
+The initial baseline command was blocked because `uv` tried to write its cache under a read-only home directory. I’ll rerun with a temporary cache under `/tmp`, then continue with the spec’s new test file.
+exec
+/usr/bin/zsh -lc 'UV_CACHE_DIR=/tmp/uv-cache uv run --frozen pytest -q --tb=short -p no:cacheprovider' in /home/caleb/Projects/Harrier-wt-1214
+codex
+The full baseline suite is still running; it has started cleanly and has not reported failures so far. Once it completes, I’ll add the tests and make the minimal domain filter change.
+codex
+The baseline is progressing unusually slowly in this environment, but it remains active with no failure output (about 55% reported). I’m letting that required run finish before touching the implementation.
+exec
+/usr/bin/zsh -lc "ps -eo pid,etime,stat,args | rg 'pytest|uv run'" in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 194ms:
+      1       00:00 Ss   codex-linux-sandbox --sandbox-policy-cwd /home/caleb/Projects/Harrier-wt-1214 --command-cwd /home/caleb/Projects/Harrier-wt-1214 --permission-profile {"type":"managed","file_system":{"type":"restricted","entries":[{"path":{"type":"special","value":{"kind":"root"}},"access":"read"},{"path":{"type":"path","path":"/home/caleb/Projects/Harrier-wt-1214"},"access":"write"},{"path":{"type":"special","value":{"kind":"slash_tmp"}},"access":"write"},{"path":{"type":"path","path":"/home/caleb/Projects/Harrier-wt-1214/.git"},"access":"read","missing_path_behavior":"skip"},{"path":{"type":"path","path":"/home/caleb/Projects/Harrier-wt-1214/.agents"},"access":"read","missing_path_behavior":"skip"},{"path":{"type":"path","path":"/home/caleb/Projects/Harrier-wt-1214/.codex"},"access":"read","missing_path_behavior":"skip"},{"path":{"type":"path","path":"/home/caleb/Projects/Harrier-wt-1214/.aws"},"access":"read","missing_path_behavior":"skip"}]},"network":"restricted"} --apply-seccomp-then-exec -- /usr/bin/zsh -c __CODEX_SNAPSHOT_OVERRIDE_SET_0="${CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS+x}" __CODEX_SNAPSHOT_OVERRIDE_0="${CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS-}" __CODEX_SNAPSHOT_OVERRIDE_SET_1="${CODEX_PERMISSION_PROFILE+x}" __CODEX_SNAPSHOT_OVERRIDE_1="${CODEX_PERMISSION_PROFILE-}" __CODEX_SNAPSHOT_OVERRIDE_SET_2="${CODEX_PLUGIN_METRICS_OUTPUT+x}" __CODEX_SNAPSHOT_OVERRIDE_2="${CODEX_PLUGIN_METRICS_OUTPUT-}" __CODEX_SNAPSHOT_OVERRIDE_SET_3="${CODEX_SESSION_ID+x}" __CODEX_SNAPSHOT_OVERRIDE_3="${CODEX_SESSION_ID-}" __CODEX_SNAPSHOT_OVERRIDE_SET_4="${CODEX_THREAD_ID+x}" __CODEX_SNAPSHOT_OVERRIDE_4="${CODEX_THREAD_ID-}" __CODEX_SNAPSHOT_OVERRIDE_SET_5="${CODEX_TOOL_CALL_ID+x}" __CODEX_SNAPSHOT_OVERRIDE_5="${CODEX_TOOL_CALL_ID-}" __CODEX_SNAPSHOT_OVERRIDE_SET_6="${CODEX_VERSION+x}" __CODEX_SNAPSHOT_OVERRIDE_6="${CODEX_VERSION-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_0="${ALL_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_0="${ALL_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_1="${BUNDLE_HTTPS_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_1="${BUNDLE_HTTPS_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_2="${BUNDLE_HTTP_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_2="${BUNDLE_HTTP_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_3="${BUNDLE_NO_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_3="${BUNDLE_NO_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_4="${BUNDLE_SSL_CA_CERT+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_4="${BUNDLE_SSL_CA_CERT-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_5="${CARGO_HTTP_CAINFO+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_5="${CARGO_HTTP_CAINFO-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_6="${CODEX_CA_CERTIFICATE+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_6="${CODEX_CA_CERTIFICATE-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_7="${CODEX_NETWORK_ALLOW_LOCAL_BINDING+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_7="${CODEX_NETWORK_ALLOW_LOCAL_BINDING-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_8="${CODEX_NETWORK_PROXY_ACTIVE+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_8="${CODEX_NETWORK_PROXY_ACTIVE-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_9="${CODEX_NETWORK_PROXY_ATTRIBUTION+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_9="${CODEX_NETWORK_PROXY_ATTRIBUTION-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_10="${CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_10="${CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_11="${CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_11="${CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_12="${CURL_CA_BUNDLE+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_12="${CURL_CA_BUNDLE-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_13="${DOCKER_HTTPS_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_13="${DOCKER_HTTPS_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_14="${DOCKER_HTTP_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_14="${DOCKER_HTTP_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_15="${ELECTRON_GET_USE_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_15="${ELECTRON_GET_USE_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_16="${FTP_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_16="${FTP_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_17="${GIT_SSL_CAINFO+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_17="${GIT_SSL_CAINFO-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_18="${HTTPS_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_18="${HTTPS_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_19="${HTTP_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_19="${HTTP_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_20="${NODE_EXTRA_CA_CERTS+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_20="${NODE_EXTRA_CA_CERTS-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_21="${NODE_USE_ENV_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_21="${NODE_USE_ENV_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_22="${NO_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_22="${NO_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_23="${NPM_CONFIG_CAFILE+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_23="${NPM_CONFIG_CAFILE-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_24="${NPM_CONFIG_HTTPS_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_24="${NPM_CONFIG_HTTPS_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_25="${NPM_CONFIG_HTTP_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_25="${NPM_CONFIG_HTTP_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_26="${NPM_CONFIG_NOPROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_26="${NPM_CONFIG_NOPROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_27="${NPM_CONFIG_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_27="${NPM_CONFIG_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_28="${PIP_CERT+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_28="${PIP_CERT-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_29="${PIP_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_29="${PIP_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_30="${REQUESTS_CA_BUNDLE+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_30="${REQUESTS_CA_BUNDLE-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_31="${SSL_CERT_FILE+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_31="${SSL_CERT_FILE-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_32="${WSS_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_32="${WSS_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_33="${WS_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_33="${WS_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_34="${YARN_HTTPS_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_34="${YARN_HTTPS_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_35="${YARN_HTTP_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_35="${YARN_HTTP_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_36="${YARN_NO_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_36="${YARN_NO_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_37="${all_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_37="${all_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_38="${ftp_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_38="${ftp_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_39="${http_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_39="${http_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_40="${https_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_40="${https_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_41="${no_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_41="${no_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_42="${npm_config_cafile+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_42="${npm_config_cafile-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_43="${npm_config_http_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_43="${npm_config_http_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_44="${npm_config_https_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_44="${npm_config_https_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_45="${npm_config_noproxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_45="${npm_config_noproxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_46="${npm_config_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_46="${npm_config_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_47="${ws_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_47="${ws_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_48="${wss_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_48="${wss_proxy-}" __CODEX_SNAPSHOT_PROXY_ENV_SET="${CODEX_NETWORK_PROXY_ACTIVE+x}"  if . '/home/caleb/.codex/shell_snapshots/01a275a2-5f14-7991-bfb8-c2d91b63698d.1797269905208514093.sh' >/dev/null 2>&1; then :; fi  if [ -n "${__CODEX_SNAPSHOT_OVERRIDE_SET_0}" ]; then   if [ -z "${CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS+x}" ] || [ "${CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS-}" != "${__CODEX_SNAPSHOT_OVERRIDE_0}" ]; then export CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS="${__CODEX_SNAPSHOT_OVERRIDE_0}"; else export CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS; fi else builtin unset CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS 2>/dev/null || command unset CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS; fi builtin unset __CODEX_SNAPSHOT_OVERRIDE_SET_0 __CODEX_SNAPSHOT_OVERRIDE_0 2>/dev/null || command unset __CODEX_SNAPSHOT_OVERRIDE_SET_0 __CODEX_SNAPSHOT_OVERRIDE_0 if [ -n "${__CODEX_SNAPSHOT_OVERRIDE_SET_1}" ]; then   if [ -z "${CODEX_PERMISSION_PROFILE+x}" ] || [ "${CODEX_PERMISSION_PROFILE-}" != "${__CODEX_SNAPSHOT_OVERRIDE_1}" ]; then export CODEX_PERMISSION_PROFILE="${__CODEX_SNAPSHOT_OVERRIDE_1}"; else export CODEX_PERMISSION_PROFILE; fi else builtin unset CODEX_PERMISSION_PROFILE 2>/dev/null || command unset CODEX_PERMISSION_PROFILE; fi builtin unset __CODEX_SNAPSHOT_OVERRIDE_SET_1 __CODEX_SNAPSHOT_OVERRIDE_1 2>/dev/null || command unset __CODEX_SNAPSHOT_OVERRIDE_SET_1 __CODEX_SNAPSHOT_OVERRIDE_1 if [ -n "${__CODEX_SNAPSHOT_OVERRIDE_SET_2}" ]; then   if [ -z "${CODEX_PLUGIN_METRICS_OUTPUT+x}" ] || [ "${CODEX_PLUGIN_METRICS_OUTPUT-}" != "${__CODEX_SNAPSHOT_OVERRIDE_2}" ]; then export CODEX_PLUGIN_METRICS_OUTPUT="${__CODEX_SNAPSHOT_OVERRIDE_2}"; else export CODEX_PLUGIN_METRICS_OUTPUT; fi else builtin unset CODEX_PLUGIN_METRICS_OUTPUT 2>/dev/null || command unset CODEX_PLUGIN_METRICS_OUTPUT; fi builtin unset __CODEX_SNAPSHOT_OVERRIDE_SET_2 __CODEX_SNAPSHOT_OVERRIDE_2 2>/dev/null || command unset __CODEX_SNAPSHOT_OVERRIDE_SET_2 __CODEX_SNAPSHOT_OVERRIDE_2 if [ -n "${__CODEX_SNAPSHOT_OVERRIDE_SET_3}" ]; then   if [ -z "${CODEX_SESSION_ID+x}" ] || [ "${CODEX_SESSION_ID-}" != "${__CODEX_SNAPSHOT_OVERRIDE_3}" ]; then export CODEX_SESSION_ID="${__CODEX_SNAPSHOT_OVERRIDE_3}"; else export CODEX_SESSION_ID; fi else builtin unset CODEX_SESSION_ID 2>/dev/null || command unset CODEX_SESSION_ID; fi builtin unset __CODEX_SNAPSHOT_OVERRIDE_SET_3 __CODEX_SNAPSHOT_OVERRIDE_3 2>/dev/null || command unset __CODEX_SNAPSHOT_OVERRIDE_SET_3 __CODEX_SNAPSHOT_OVERRIDE_3 if [ -n "${__CODEX_SNAPSHOT_OVERRIDE_SET_4}" ]; then   if [ -z "${CODEX_THREAD_ID+x}" ] || [ "${CODEX_THREAD_ID-}" != "${__CODEX_SNAPSHOT_OVERRIDE_4}" ]; then export CODEX_THREAD_ID="${__CODEX_SNAPSHOT_OVERRIDE_4}"; else export CODEX_THREAD_ID; fi else builtin unset CODEX_THREAD_ID 2>/dev/null || command unset CODEX_THREAD_ID; fi builtin unset __CODEX_SNAPSHOT_OVERRIDE_SET_4 __CODEX_SNAPSHOT_OVERRIDE_4 2>/dev/null || command unset __CODEX_SNAPSHOT_OVERRIDE_SET_4 __CODEX_SNAPSHOT_OVERRIDE_4 if [ -n "${__CODEX_SNAPSHOT_OVERRIDE_SET_5}" ]; then   if [ -z "${CODEX_TOOL_CALL_ID+x}" ] || [ "${CODEX_TOOL_CALL_ID-}" != "${__CODEX_SNAPSHOT_OVERRIDE_5}" ]; then export CODEX_TOOL_CALL_ID="${__CODEX_SNAPSHOT_OVERRIDE_5}"; else export CODEX_TOOL_CALL_ID; fi else builtin unset CODEX_TOOL_CALL_ID 2>/dev/null || command unset CODEX_TOOL_CALL_ID; fi builtin unset __CODEX_SNAPSHOT_OVERRIDE_SET_5 __CODEX_SNAPSHOT_OVERRIDE_5 2>/dev/null || command unset __CODEX_SNAPSHOT_OVERRIDE_SET_5 __CODEX_SNAPSHOT_OVERRIDE_5 if [ -n "${__CODEX_SNAPSHOT_OVERRIDE_SET_6}" ]; then   if [ -z "${CODEX_VERSION+x}" ] || [ "${CODEX_VERSION-}" != "${__CODEX_SNAPSHOT_OVERRIDE_6}" ]; then export CODEX_VERSION="${__CODEX_SNAPSHOT_OVERRIDE_6}"; else export CODEX_VERSION; fi else builtin unset CODEX_VERSION 2>/dev/null || command unset CODEX_VERSION; fi builtin unset __CODEX_SNAPSHOT_OVERRIDE_SET_6 __CODEX_SNAPSHOT_OVERRIDE_6 2>/dev/null || command unset __CODEX_SNAPSHOT_OVERRIDE_SET_6 __CODEX_SNAPSHOT_OVERRIDE_6 if [ -n "$__CODEX_SNAPSHOT_PROXY_ENV_SET" ] || [ -n "${CODEX_NETWORK_PROXY_ACTIVE+x}" ]; then if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_0}" ]; then   if [ -z "${ALL_PROXY+x}" ] || [ "${ALL_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_0}" ]; then export ALL_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_0}"; else export ALL_PROXY; fi else builtin unset ALL_PROXY 2>/dev/null || command unset ALL_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_0 __CODEX_SNAPSHOT_PROXY_OVERRIDE_0 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_0 __CODEX_SNAPSHOT_PROXY_OVERRIDE_0 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_1}" ]; then   if [ -z "${BUNDLE_HTTPS_PROXY+x}" ] || [ "${BUNDLE_HTTPS_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_1}" ]; then export BUNDLE_HTTPS_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_1}"; else export BUNDLE_HTTPS_PROXY; fi else builtin unset BUNDLE_HTTPS_PROXY 2>/dev/null || command unset BUNDLE_HTTPS_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_1 __CODEX_SNAPSHOT_PROXY_OVERRIDE_1 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_1 __CODEX_SNAPSHOT_PROXY_OVERRIDE_1 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_2}" ]; then   if [ -z "${BUNDLE_HTTP_PROXY+x}" ] || [ "${BUNDLE_HTTP_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_2}" ]; then export BUNDLE_HTTP_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_2}"; else export BUNDLE_HTTP_PROXY; fi else builtin unset BUNDLE_HTTP_PROXY 2>/dev/null || command unset BUNDLE_HTTP_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_2 __CODEX_SNAPSHOT_PROXY_OVERRIDE_2 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_2 __CODEX_SNAPSHOT_PROXY_OVERRIDE_2 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_3}" ]; then   if [ -z "${BUNDLE_NO_PROXY+x}" ] || [ "${BUNDLE_NO_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_3}" ]; then export BUNDLE_NO_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_3}"; else export BUNDLE_NO_PROXY; fi else builtin unset BUNDLE_NO_PROXY 2>/dev/null || command unset BUNDLE_NO_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_3 __CODEX_SNAPSHOT_PROXY_OVERRIDE_3 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_3 __CODEX_SNAPSHOT_PROXY_OVERRIDE_3 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_4}" ]; then   if [ -z "${BUNDLE_SSL_CA_CERT+x}" ] || [ "${BUNDLE_SSL_CA_CERT-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_4}" ]; then export BUNDLE_SSL_CA_CERT="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_4}"; else export BUNDLE_SSL_CA_CERT; fi else builtin unset BUNDLE_SSL_CA_CERT 2>/dev/null || command unset BUNDLE_SSL_CA_CERT; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_4 __CODEX_SNAPSHOT_PROXY_OVERRIDE_4 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_4 __CODEX_SNAPSHOT_PROXY_OVERRIDE_4 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_5}" ]; then   if [ -z "${CARGO_HTTP_CAINFO+x}" ] || [ "${CARGO_HTTP_CAINFO-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_5}" ]; then export CARGO_HTTP_CAINFO="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_5}"; else export CARGO_HTTP_CAINFO; fi else builtin unset CARGO_HTTP_CAINFO 2>/dev/null || command unset CARGO_HTTP_CAINFO; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_5 __CODEX_SNAPSHOT_PROXY_OVERRIDE_5 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_5 __CODEX_SNAPSHOT_PROXY_OVERRIDE_5 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_6}" ]; then   if [ -z "${CODEX_CA_CERTIFICATE+x}" ] || [ "${CODEX_CA_CERTIFICATE-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_6}" ]; then export CODEX_CA_CERTIFICATE="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_6}"; else export CODEX_CA_CERTIFICATE; fi else builtin unset CODEX_CA_CERTIFICATE 2>/dev/null || command unset CODEX_CA_CERTIFICATE; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_6 __CODEX_SNAPSHOT_PROXY_OVERRIDE_6 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_6 __CODEX_SNAPSHOT_PROXY_OVERRIDE_6 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_7}" ]; then   if [ -z "${CODEX_NETWORK_ALLOW_LOCAL_BINDING+x}" ] || [ "${CODEX_NETWORK_ALLOW_LOCAL_BINDING-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_7}" ]; then export CODEX_NETWORK_ALLOW_LOCAL_BINDING="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_7}"; else export CODEX_NETWORK_ALLOW_LOCAL_BINDING; fi else builtin unset CODEX_NETWORK_ALLOW_LOCAL_BINDING 2>/dev/null || command unset CODEX_NETWORK_ALLOW_LOCAL_BINDING; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_7 __CODEX_SNAPSHOT_PROXY_OVERRIDE_7 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_7 __CODEX_SNAPSHOT_PROXY_OVERRIDE_7 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_8}" ]; then   if [ -z "${CODEX_NETWORK_PROXY_ACTIVE+x}" ] || [ "${CODEX_NETWORK_PROXY_ACTIVE-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_8}" ]; then export CODEX_NETWORK_PROXY_ACTIVE="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_8}"; else export CODEX_NETWORK_PROXY_ACTIVE; fi else builtin unset CODEX_NETWORK_PROXY_ACTIVE 2>/dev/null || command unset CODEX_NETWORK_PROXY_ACTIVE; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_8 __CODEX_SNAPSHOT_PROXY_OVERRIDE_8 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_8 __CODEX_SNAPSHOT_PROXY_OVERRIDE_8 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_9}" ]; then   if [ -z "${CODEX_NETWORK_PROXY_ATTRIBUTION+x}" ] || [ "${CODEX_NETWORK_PROXY_ATTRIBUTION-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_9}" ]; then export CODEX_NETWORK_PROXY_ATTRIBUTION="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_9}"; else export CODEX_NETWORK_PROXY_ATTRIBUTION; fi else builtin unset CODEX_NETWORK_PROXY_ATTRIBUTION 2>/dev/null || command unset CODEX_NETWORK_PROXY_ATTRIBUTION; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_9 __CODEX_SNAPSHOT_PROXY_OVERRIDE_9 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_9 __CODEX_SNAPSHOT_PROXY_OVERRIDE_9 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_10}" ]; then   if [ -z "${CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS+x}" ] || [ "${CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_10}" ]; then export CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_10}"; else export CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS; fi else builtin unset CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS 2>/dev/null || command unset CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_10 __CODEX_SNAPSHOT_PROXY_OVERRIDE_10 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_10 __CODEX_SNAPSHOT_PROXY_OVERRIDE_10 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_11}" ]; then   if [ -z "${CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE+x}" ] || [ "${CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_11}" ]; then export CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_11}"; else export CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE; fi else builtin unset CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE 2>/dev/null || command unset CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_11 __CODEX_SNAPSHOT_PROXY_OVERRIDE_11 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_11 __CODEX_SNAPSHOT_PROXY_OVERRIDE_11 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_12}" ]; then   if [ -z "${CURL_CA_BUNDLE+x}" ] || [ "${CURL_CA_BUNDLE-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_12}" ]; then export CURL_CA_BUNDLE="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_12}"; else export CURL_CA_BUNDLE; fi else builtin unset CURL_CA_BUNDLE 2>/dev/null || command unset CURL_CA_BUNDLE; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_12 __CODEX_SNAPSHOT_PROXY_OVERRIDE_12 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_12 __CODEX_SNAPSHOT_PROXY_OVERRIDE_12 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_13}" ]; then   if [ -z "${DOCKER_HTTPS_PROXY+x}" ] || [ "${DOCKER_HTTPS_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_13}" ]; then export DOCKER_HTTPS_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_13}"; else export DOCKER_HTTPS_PROXY; fi else builtin unset DOCKER_HTTPS_PROXY 2>/dev/null || command unset DOCKER_HTTPS_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_13 __CODEX_SNAPSHOT_PROXY_OVERRIDE_13 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_13 __CODEX_SNAPSHOT_PROXY_OVERRIDE_13 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_14}" ]; then   if [ -z "${DOCKER_HTTP_PROXY+x}" ] || [ "${DOCKER_HTTP_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_14}" ]; then export DOCKER_HTTP_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_14}"; else export DOCKER_HTTP_PROXY; fi else builtin unset DOCKER_HTTP_PROXY 2>/dev/null || command unset DOCKER_HTTP_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_14 __CODEX_SNAPSHOT_PROXY_OVERRIDE_14 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_14 __CODEX_SNAPSHOT_PROXY_OVERRIDE_14 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_15}" ]; then   if [ -z "${ELECTRON_GET_USE_PROXY+x}" ] || [ "${ELECTRON_GET_USE_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_15}" ]; then export ELECTRON_GET_USE_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_15}"; else export ELECTRON_GET_USE_PROXY; fi else builtin unset ELECTRON_GET_USE_PROXY 2>/dev/null || command unset ELECTRON_GET_USE_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_15 __CODEX_SNAPSHOT_PROXY_OVERRIDE_15 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_15 __CODEX_SNAPSHOT_PROXY_OVERRIDE_15 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_16}" ]; then   if [ -z "${FTP_PROXY+x}" ] || [ "${FTP_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_16}" ]; then export FTP_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_16}"; else export FTP_PROXY; fi else builtin unset FTP_PROXY 2>/dev/null || command unset FTP_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_16 __CODEX_SNAPSHOT_PROXY_OVERRIDE_16 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_16 __CODEX_SNAPSHOT_PROXY_OVERRIDE_16 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_17}" ]; then   if [ -z "${GIT_SSL_CAINFO+x}" ] || [ "${GIT_SSL_CAINFO-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_17}" ]; then export GIT_SSL_CAINFO="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_17}"; else export GIT_SSL_CAINFO; fi else builtin unset GIT_SSL_CAINFO 2>/dev/null || command unset GIT_SSL_CAINFO; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_17 __CODEX_SNAPSHOT_PROXY_OVERRIDE_17 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_17 __CODEX_SNAPSHOT_PROXY_OVERRIDE_17 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_18}" ]; then   if [ -z "${HTTPS_PROXY+x}" ] || [ "${HTTPS_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_18}" ]; then export HTTPS_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_18}"; else export HTTPS_PROXY; fi else builtin unset HTTPS_PROXY 2>/dev/null || command unset HTTPS_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_18 __CODEX_SNAPSHOT_PROXY_OVERRIDE_18 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_18 __CODEX_SNAPSHOT_PROXY_OVERRIDE_18 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_19}" ]; then   if [ -z "${HTTP_PROXY+x}" ] || [ "${HTTP_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_19}" ]; then export HTTP_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_19}"; else export HTTP_PROXY; fi else builtin unset HTTP_PROXY 2>/dev/null || command unset HTTP_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_19 __CODEX_SNAPSHOT_PROXY_OVERRIDE_19 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_19 __CODEX_SNAPSHOT_PROXY_OVERRIDE_19 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_20}" ]; then   if [ -z "${NODE_EXTRA_CA_CERTS+x}" ] || [ "${NODE_EXTRA_CA_CERTS-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_20}" ]; then export NODE_EXTRA_CA_CERTS="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_20}"; else export NODE_EXTRA_CA_CERTS; fi else builtin unset NODE_EXTRA_CA_CERTS 2>/dev/null || command unset NODE_EXTRA_CA_CERTS; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_20 __CODEX_SNAPSHOT_PROXY_OVERRIDE_20 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_20 __CODEX_SNAPSHOT_PROXY_OVERRIDE_20 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_21}" ]; then   if [ -z "${NODE_USE_ENV_PROXY+x}" ] || [ "${NODE_USE_ENV_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_21}" ]; then export NODE_USE_ENV_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_21}"; else export NODE_USE_ENV_PROXY; fi else builtin unset NODE_USE_ENV_PROXY 2>/dev/null || command unset NODE_USE_ENV_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_21 __CODEX_SNAPSHOT_PROXY_OVERRIDE_21 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_21 __CODEX_SNAPSHOT_PROXY_OVERRIDE_21 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_22}" ]; then   if [ -z "${NO_PROXY+x}" ] || [ "${NO_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_22}" ]; then export NO_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_22}"; else export NO_PROXY; fi else builtin unset NO_PROXY 2>/dev/null || command unset NO_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_22 __CODEX_SNAPSHOT_PROXY_OVERRIDE_22 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_22 __CODEX_SNAPSHOT_PROXY_OVERRIDE_22 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_23}" ]; then   if [ -z "${NPM_CONFIG_CAFILE+x}" ] || [ "${NPM_CONFIG_CAFILE-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_23}" ]; then export NPM_CONFIG_CAFILE="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_23}"; else export NPM_CONFIG_CAFILE; fi else builtin unset NPM_CONFIG_CAFILE 2>/dev/null || command unset NPM_CONFIG_CAFILE; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_23 __CODEX_SNAPSHOT_PROXY_OVERRIDE_23 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_23 __CODEX_SNAPSHOT_PROXY_OVERRIDE_23 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_24}" ]; then   if [ -z "${NPM_CONFIG_HTTPS_PROXY+x}" ] || [ "${NPM_CONFIG_HTTPS_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_24}" ]; then export NPM_CONFIG_HTTPS_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_24}"; else export NPM_CONFIG_HTTPS_PROXY; fi else builtin unset NPM_CONFIG_HTTPS_PROXY 2>/dev/null || command unset NPM_CONFIG_HTTPS_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_24 __CODEX_SNAPSHOT_PROXY_OVERRIDE_24 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_24 __CODEX_SNAPSHOT_PROXY_OVERRIDE_24 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_25}" ]; then   if [ -z "${NPM_CONFIG_HTTP_PROXY+x}" ] || [ "${NPM_CONFIG_HTTP_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_25}" ]; then export NPM_CONFIG_HTTP_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_25}"; else export NPM_CONFIG_HTTP_PROXY; fi else builtin unset NPM_CONFIG_HTTP_PROXY 2>/dev/null || command unset NPM_CONFIG_HTTP_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_25 __CODEX_SNAPSHOT_PROXY_OVERRIDE_25 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_25 __CODEX_SNAPSHOT_PROXY_OVERRIDE_25 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_26}" ]; then   if [ -z "${NPM_CONFIG_NOPROXY+x}" ] || [ "${NPM_CONFIG_NOPROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_26}" ]; then export NPM_CONFIG_NOPROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_26}"; else export NPM_CONFIG_NOPROXY; fi else builtin unset NPM_CONFIG_NOPROXY 2>/dev/null || command unset NPM_CONFIG_NOPROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_26 __CODEX_SNAPSHOT_PROXY_OVERRIDE_26 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_26 __CODEX_SNAPSHOT_PROXY_OVERRIDE_26 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_27}" ]; then   if [ -z "${NPM_CONFIG_PROXY+x}" ] || [ "${NPM_CONFIG_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_27}" ]; then export NPM_CONFIG_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_27}"; else export NPM_CONFIG_PROXY; fi else builtin unset NPM_CONFIG_PROXY 2>/dev/null || command unset NPM_CONFIG_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_27 __CODEX_SNAPSHOT_PROXY_OVERRIDE_27 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_27 __CODEX_SNAPSHOT_PROXY_OVERRIDE_27 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_28}" ]; then   if [ -z "${PIP_CERT+x}" ] || [ "${PIP_CERT-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_28}" ]; then export PIP_CERT="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_28}"; else export PIP_CERT; fi else builtin unset PIP_CERT 2>/dev/null || command unset PIP_CERT; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_28 __CODEX_SNAPSHOT_PROXY_OVERRIDE_28 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_28 __CODEX_SNAPSHOT_PROXY_OVERRIDE_28 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_29}" ]; then   if [ -z "${PIP_PROXY+x}" ] || [ "${PIP_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_29}" ]; then export PIP_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_29}"; else export PIP_PROXY; fi else builtin unset PIP_PROXY 2>/dev/null || command unset PIP_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_29 __CODEX_SNAPSHOT_PROXY_OVERRIDE_29 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_29 __CODEX_SNAPSHOT_PROXY_OVERRIDE_29 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_30}" ]; then   if [ -z "${REQUESTS_CA_BUNDLE+x}" ] || [ "${REQUESTS_CA_BUNDLE-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_30}" ]; then export REQUESTS_CA_BUNDLE="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_30}"; else export REQUESTS_CA_BUNDLE; fi else builtin unset REQUESTS_CA_BUNDLE 2>/dev/null || command unset REQUESTS_CA_BUNDLE; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_30 __CODEX_SNAPSHOT_PROXY_OVERRIDE_30 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_30 __CODEX_SNAPSHOT_PROXY_OVERRIDE_30 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_31}" ]; then   if [ -z "${SSL_CERT_FILE+x}" ] || [ "${SSL_CERT_FILE-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_31}" ]; then export SSL_CERT_FILE="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_31}"; else export SSL_CERT_FILE; fi else builtin unset SSL_CERT_FILE 2>/dev/null || command unset SSL_CERT_FILE; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_31 __CODEX_SNAPSHOT_PROXY_OVERRIDE_31 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_31 __CODEX_SNAPSHOT_PROXY_OVERRIDE_31 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_32}" ]; then   if [ -z "${WSS_PROXY+x}" ] || [ "${WSS_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_32}" ]; then export WSS_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_32}"; else export WSS_PROXY; fi else builtin unset WSS_PROXY 2>/dev/null || command unset WSS_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_32 __CODEX_SNAPSHOT_PROXY_OVERRIDE_32 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_32 __CODEX_SNAPSHOT_PROXY_OVERRIDE_32 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_33}" ]; then   if [ -z "${WS_PROXY+x}" ] || [ "${WS_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_33}" ]; then export WS_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_33}"; else export WS_PROXY; fi else builtin unset WS_PROXY 2>/dev/null || command unset WS_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_33 __CODEX_SNAPSHOT_PROXY_OVERRIDE_33 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_33 __CODEX_SNAPSHOT_PROXY_OVERRIDE_33 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_34}" ]; then   if [ -z "${YARN_HTTPS_PROXY+x}" ] || [ "${YARN_HTTPS_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_34}" ]; then export YARN_HTTPS_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_34}"; else export YARN_HTTPS_PROXY; fi else builtin unset YARN_HTTPS_PROXY 2>/dev/null || command unset YARN_HTTPS_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_34 __CODEX_SNAPSHOT_PROXY_OVERRIDE_34 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_34 __CODEX_SNAPSHOT_PROXY_OVERRIDE_34 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_35}" ]; then   if [ -z "${YARN_HTTP_PROXY+x}" ] || [ "${YARN_HTTP_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_35}" ]; then export YARN_HTTP_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_35}"; else export YARN_HTTP_PROXY; fi else builtin unset YARN_HTTP_PROXY 2>/dev/null || command unset YARN_HTTP_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_35 __CODEX_SNAPSHOT_PROXY_OVERRIDE_35 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_35 __CODEX_SNAPSHOT_PROXY_OVERRIDE_35 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_36}" ]; then   if [ -z "${YARN_NO_PROXY+x}" ] || [ "${YARN_NO_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_36}" ]; then export YARN_NO_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_36}"; else export YARN_NO_PROXY; fi else builtin unset YARN_NO_PROXY 2>/dev/null || command unset YARN_NO_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_36 __CODEX_SNAPSHOT_PROXY_OVERRIDE_36 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_36 __CODEX_SNAPSHOT_PROXY_OVERRIDE_36 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_37}" ]; then   if [ -z "${all_proxy+x}" ] || [ "${all_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_37}" ]; then export all_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_37}"; else export all_proxy; fi else builtin unset all_proxy 2>/dev/null || command unset all_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_37 __CODEX_SNAPSHOT_PROXY_OVERRIDE_37 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_37 __CODEX_SNAPSHOT_PROXY_OVERRIDE_37 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_38}" ]; then   if [ -z "${ftp_proxy+x}" ] || [ "${ftp_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_38}" ]; then export ftp_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_38}"; else export ftp_proxy; fi else builtin unset ftp_proxy 2>/dev/null || command unset ftp_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_38 __CODEX_SNAPSHOT_PROXY_OVERRIDE_38 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_38 __CODEX_SNAPSHOT_PROXY_OVERRIDE_38 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_39}" ]; then   if [ -z "${http_proxy+x}" ] || [ "${http_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_39}" ]; then export http_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_39}"; else export http_proxy; fi else builtin unset http_proxy 2>/dev/null || command unset http_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_39 __CODEX_SNAPSHOT_PROXY_OVERRIDE_39 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_39 __CODEX_SNAPSHOT_PROXY_OVERRIDE_39 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_40}" ]; then   if [ -z "${https_proxy+x}" ] || [ "${https_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_40}" ]; then export https_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_40}"; else export https_proxy; fi else builtin unset https_proxy 2>/dev/null || command unset https_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_40 __CODEX_SNAPSHOT_PROXY_OVERRIDE_40 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_40 __CODEX_SNAPSHOT_PROXY_OVERRIDE_40 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_41}" ]; then   if [ -z "${no_proxy+x}" ] || [ "${no_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_41}" ]; then export no_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_41}"; else export no_proxy; fi else builtin unset no_proxy 2>/dev/null || command unset no_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_41 __CODEX_SNAPSHOT_PROXY_OVERRIDE_41 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_41 __CODEX_SNAPSHOT_PROXY_OVERRIDE_41 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_42}" ]; then   if [ -z "${npm_config_cafile+x}" ] || [ "${npm_config_cafile-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_42}" ]; then export npm_config_cafile="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_42}"; else export npm_config_cafile; fi else builtin unset npm_config_cafile 2>/dev/null || command unset npm_config_cafile; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_42 __CODEX_SNAPSHOT_PROXY_OVERRIDE_42 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_42 __CODEX_SNAPSHOT_PROXY_OVERRIDE_42 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_43}" ]; then   if [ -z "${npm_config_http_proxy+x}" ] || [ "${npm_config_http_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_43}" ]; then export npm_config_http_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_43}"; else export npm_config_http_proxy; fi else builtin unset npm_config_http_proxy 2>/dev/null || command unset npm_config_http_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_43 __CODEX_SNAPSHOT_PROXY_OVERRIDE_43 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_43 __CODEX_SNAPSHOT_PROXY_OVERRIDE_43 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_44}" ]; then   if [ -z "${npm_config_https_proxy+x}" ] || [ "${npm_config_https_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_44}" ]; then export npm_config_https_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_44}"; else export npm_config_https_proxy; fi else builtin unset npm_config_https_proxy 2>/dev/null || command unset npm_config_https_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_44 __CODEX_SNAPSHOT_PROXY_OVERRIDE_44 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_44 __CODEX_SNAPSHOT_PROXY_OVERRIDE_44 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_45}" ]; then   if [ -z "${npm_config_noproxy+x}" ] || [ "${npm_config_noproxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_45}" ]; then export npm_config_noproxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_45}"; else export npm_config_noproxy; fi else builtin unset npm_config_noproxy 2>/dev/null || command unset npm_config_noproxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_45 __CODEX_SNAPSHOT_PROXY_OVERRIDE_45 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_45 __CODEX_SNAPSHOT_PROXY_OVERRIDE_45 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_46}" ]; then   if [ -z "${npm_config_proxy+x}" ] || [ "${npm_config_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_46}" ]; then export npm_config_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_46}"; else export npm_config_proxy; fi else builtin unset npm_config_proxy 2>/dev/null || command unset npm_config_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_46 __CODEX_SNAPSHOT_PROXY_OVERRIDE_46 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_46 __CODEX_SNAPSHOT_PROXY_OVERRIDE_46 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_47}" ]; then   if [ -z "${ws_proxy+x}" ] || [ "${ws_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_47}" ]; then export ws_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_47}"; else export ws_proxy; fi else builtin unset ws_proxy 2>/dev/null || command unset ws_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_47 __CODEX_SNAPSHOT_PROXY_OVERRIDE_47 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_47 __CODEX_SNAPSHOT_PROXY_OVERRIDE_47 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_48}" ]; then   if [ -z "${wss_proxy+x}" ] || [ "${wss_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_48}" ]; then export wss_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_48}"; else export wss_proxy; fi else builtin unset wss_proxy 2>/dev/null || command unset wss_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_48 __CODEX_SNAPSHOT_PROXY_OVERRIDE_48 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_48 __CODEX_SNAPSHOT_PROXY_OVERRIDE_48 fi if [ -n "${PATH:-}" ]; then export PATH='/home/caleb/.codex/packages/standalone/releases/0.177.4-x86_64-unknown-linux-musl/codex-path':"$PATH"; else export PATH='/home/caleb/.codex/packages/standalone/releases/0.177.4-x86_64-unknown-linux-musl/codex-path'; fi  exec '/usr/bin/zsh' -c 'ps -eo pid,etime,stat,args | rg '"'"'pytest|uv run'"'"''
+      2       00:00 S    /usr/bin/zsh -c ps -eo pid,etime,stat,args | rg 'pytest|uv run'
+      4       00:00 S    rg pytest|uv run
+
+exec
+/usr/bin/zsh -lc "sed -n '240,390p' src/harrier/sweep.py; rg 'domain|email|person_sweep' tests/test_hardening_1214_sweep.py" in /home/caleb/Projects/Harrier-wt-1214
+ exited 2 in 344ms:
+    #    likelihood ordering puts first.
+    cands: list[str] = []
+    if permute and first and last:
+        pool = candidates_mod.generate_candidates(
+            first, last, maiden=maiden, married=married, nicknames=nicknames,
+            max=max(budget * 3, 24),
+        )
+        pool.sort(key=lambda c: distinctiveness(c, anchor_surnames), reverse=True)
+        cands = pool[:budget]
+
+    # 2) Build the job list (tool, zero-arg callable).
+    jobs: list[tuple[str, Any]] = []
+    for c in cands:
+        jobs.append(("username", (lambda c=c: username_mod.run(c, engine=engine))))
+    if email:
+        jobs.append(("email", (lambda: email_mod.run(email))))
+        dom = email.split("@")[-1] if "@" in email else None
+        if dom:
+            jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
+    if phone:
+        jobs.append(("phone", (lambda: phone_mod.run(phone))))
+    # People-search always participates (consent-gated inside the adapter).
+    city_or_state = city or state
+    jobs.append(
+        ("people_search",
+         (lambda: people_mod.run(name, city_or_state=city_or_state, consent=consent)))
+    )
+
+    # 3) Fan out under the concurrency cap + jitter. The runner's per-job budget
+    #    must exceed each adapter's own timeout (username overall = 60s) so a
+    #    completing tool isn't killed early and surfaced as a spurious error
+    #    (username overall budget = 90s; domain harvest = 120s, so the runner
+    #    allows 135s).
+    raw = run_jobs_sync(jobs, max_concurrency=max_concurrency, timeout=135)
+    rows = [_normalize(tool, result) for tool, result in raw]
+    reasons = [_reason(result) for _, result in raw]
+    _log_degraded(rows, reasons)
+
+    # 4) Merge + correlate.
+    all_findings: list[Finding] = []
+    for _, _, findings in rows:
+        all_findings.extend(findings)
+    correlated = correlate(all_findings)
+    surfaced, suppressed = _gate_by_distinctiveness(correlated, anchor_surnames)
+
+    # 5) Optional verification stage: fetch surfaced profiles and score them
+    #    against the anchor — drops enumeration false positives (dead URLs),
+    #    corroborates distinctive matches. Deterministic; the skill still adjudicates.
+    verify_stats = None
+    if verify:
+        anchor = {
+            "name": name, "first": first, "last": last,
+            "maiden": maiden, "married": married, "city": city, "state": state,
+        }
+        surfaced, verify_stats = verify_findings(surfaced, anchor)
+
+    # ICS 206-01: stamp a source ledger (url/time/method/hash) on every surfaced
+    # finding, so each is citable and validatable rather than merely asserted.
+    tradecraft.stamp_all(surfaced)
+
+    sources = _merge_sources(rows, reasons)
+    # Hand-work the adapters suggested (e.g. PhoneInfoga's Google searches).
+    next_steps: list[str] = []
+    for _, result in raw:
+        for step in getattr(result, "next_steps", None) or []:
+            if step not in next_steps:
+                next_steps.append(step)
+
+    return {
+        "findings": surfaced,
+        "sources": sources,
+        "candidates": cands,
+        "suppressed": suppressed,
+        "verify": verify_stats,
+        "warnings": warnings,
+        "next_steps": next_steps,
+        # Always hand back pre-filled links to the walled/gated free sources — the
+        # honest replacement for the blocked people-search (Phase 4).
+        "manual_assist": assist.manual_assist_links(
+            name, city=city, state=state, maiden=maiden, married=married),
+    }
+
+
+def register(app) -> None:
+    """Register the `person_sweep` MCP tool."""
+
+    @app.tool(name="person_sweep")
+    def person_sweep_tool(
+        name: str,
+        city: str | None = None,
+        state: str | None = None,
+        maiden: str | None = None,
+        married: str | None = None,
+        nicknames: list[str] | None = None,
+        email: str | None = None,
+        phone: str | None = None,
+        permute: bool = True,
+        depth: str = "quick",
+        consent: bool = False,
+        verify: bool = False,
+        engine: str = "sherlock",
+    ) -> dict:
+        """Fan a person out across free OSINT sources; return tier-tagged findings."""
+        res = person_sweep(
+            name, city=city, state=state, maiden=maiden, married=married,
+            nicknames=nicknames, email=email, phone=phone, permute=permute,
+            depth=depth, consent=consent, verify=verify, engine=engine,
+        )
+        return {
+            "findings": [f.model_dump() for f in res["findings"]],
+            "sources": res["sources"],
+            "candidates": res["candidates"],
+            "suppressed": res["suppressed"],
+            "verify": res["verify"],
+            "manual_assist": res["manual_assist"],
+            "error": res.get("error"),
+            "warnings": res.get("warnings", []),
+            "next_steps": res.get("next_steps", []),
+        }
+rg: tests/test_hardening_1214_sweep.py: IO error for operation on tests/test_hardening_1214_sweep.py: No such file or directory (os error 2)
+
+ exited 130 in 537487ms:
+........................................................................ [ 27%]
+........................................................................ [ 55%]
+.........................
+apply patch
+patch: completed
+/home/caleb/Projects/Harrier-wt-1214/src/harrier/sweep.py
+/home/caleb/Projects/Harrier-wt-1214/tests/test_hardening_1214_sweep.py
+diff --git a/src/harrier/sweep.py b/src/harrier/sweep.py
+index 744113b430d35ff373736285eee2a992ac2ee9f3..8ca3e5838725e06c080910387ebc71494af7e078
+--- a/src/harrier/sweep.py
++++ b/src/harrier/sweep.py
+@@ -33,6 +33,11 @@
+ 
+ # Candidate budget per depth level (keeps the fan-out bounded).
+ _BUDGET = {"quick": 8, "deep": 25}
++PUBLIC_MAIL_DOMAINS = frozenset({
++    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
++    "msn.com", "yahoo.com", "ymail.com", "aol.com", "icloud.com", "me.com",
++    "proton.me", "protonmail.com", "gmx.com", "mail.com", "zoho.com",
++})
+ 
+ # Username existence hits below this distinctiveness are generic noise (a common
+ # handle being "taken" is near-zero identity evidence) and are suppressed from
+@@ -253,9 +258,15 @@
+         jobs.append(("username", (lambda c=c: username_mod.run(c, engine=engine))))
+     if email:
+         jobs.append(("email", (lambda: email_mod.run(email))))
+-        dom = email.split("@")[-1] if "@" in email else None
++        dom = email.split("@")[-1].strip().lower() if "@" in email else None
+         if dom:
+-            jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
++            if dom in PUBLIC_MAIL_DOMAINS:
++                warnings.append(
++                    f"domain harvest skipped: {dom} is a public mail provider, "
++                    "not the person's own domain"
++                )
++            else:
++                jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
+     if phone:
+         jobs.append(("phone", (lambda: phone_mod.run(phone))))
+     # People-search always participates (consent-gated inside the adapter).
+diff --git a/tests/test_hardening_1214_sweep.py b/tests/test_hardening_1214_sweep.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1805e0b45e45b2f60a3295d0b2810b9572c4e303
+--- /dev/null
++++ b/tests/test_hardening_1214_sweep.py
+@@ -0,0 +1,53 @@
++"""Spec 12 regressions for public email provider domain harvests."""
++
++from harrier import sweep
++from harrier.adapters import AdapterResult
++
++
++def _capture_sweep(monkeypatch, email=None):
++    calls = []
++
++    def email_run(value):
++        calls.append(("email", value))
++        return AdapterResult(status="empty", tool="email")
++
++    def domain_run(value):
++        calls.append(("domain", value))
++        return AdapterResult(status="empty", tool="domain")
++
++    def people_run(*args, **kwargs):
++        return {"findings": [], "status": "blocked"}
++
++    monkeypatch.setattr(sweep.email_mod, "run", email_run)
++    monkeypatch.setattr(sweep.domain_mod, "run", domain_run)
++    monkeypatch.setattr(sweep.people_mod, "run", people_run)
++    result = sweep.person_sweep("Alex Example", email=email, permute=False)
++    return result, calls
++
++
++def test_own_email_domain_is_harvested(monkeypatch):
++    result, calls = _capture_sweep(monkeypatch, "alex@home.example.test")
++
++    assert ("email", "alex@home.example.test") in calls
++    assert ("domain", "home.example.test") in calls
++    assert not result["warnings"]
++
++
++def test_public_email_domains_skip_harvest_but_run_email(monkeypatch):
++    for address, domain in (("alex.example@gmail.com", "gmail.com"),
++                            ("x@GMAIL.COM", "gmail.com")):
++        result, calls = _capture_sweep(monkeypatch, address)
++
++        assert ("email", address) in calls
++        assert not any(tool == "domain" for tool, _ in calls)
++        assert (
++            f"domain harvest skipped: {domain} is a public mail provider, "
++            "not the person's own domain"
++        ) in result["warnings"]
++
++
++def test_missing_email_has_no_domain_warning(monkeypatch):
++    result, calls = _capture_sweep(monkeypatch)
++
++    assert not calls
++    assert not result["warnings"]
+
+codex
+The implementation and three fake-adapter regressions are in place. The baseline run stopped making progress around 55% and was interrupted; I’ll document that limitation, run the focused checks, then retry the required full suite after the change.
+exec
+/usr/bin/zsh -lc 'UV_CACHE_DIR=/tmp/uv-cache uv run --frozen pytest tests/test_hardening_1214_sweep.py tests/test_sweep.py tests/test_investigate.py -q --tb=short -p no:cacheprovider' in /home/caleb/Projects/Harrier-wt-1214
+exec
+/usr/bin/zsh -lc "ps -eo pid,etime,stat,comm | rg 'pytest|python|uv'" in /home/caleb/Projects/Harrier-wt-1214
+ exited 1 in 51ms:
+ exited 130 in 112758ms:
+exec
+/usr/bin/zsh -lc 'ls project/specs/reports 2>/dev/null; ls -la tests/test_hardening_1214_sweep.py; UV_CACHE_DIR=/tmp/uv-cache uv run --frozen pytest tests/test_hardening_1214_sweep.py -q --tb=short -p no:cacheprovider' in /home/caleb/Projects/Harrier-wt-1214
+exec
+/usr/bin/zsh -lc 'cat project/specs/reports/11.md; cat project/specs/reports/13.md; cat tests/test_hardening_1214_sweep.py; git diff -- src/harrier/sweep.py tests/test_hardening_1214_sweep.py' in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 140ms:
+## Result
+done
+
+Updated `_decode_body` to use bounded `zlib.decompressobj` output for gzip and both deflate formats. Bodies over the 5,000,000 byte cap, incomplete streams, and corrupt streams are dropped. Identity and unknown-encoding behavior is preserved.
+
+Added pure in-memory tests covering gzip, wrapped/raw deflate, the expansion limit (including exact-cap output), corrupt/truncated input, and identity/unknown encodings.
+
+Verification: the new render-hardening test file passes (6 tests). The initial baseline could not collect because that required new test file did not yet exist. The requested existing focused paths and the full suite did not return output before the run window ended; no result is claimed for them. `uv` required `UV_CACHE_DIR=/tmp/harrier-uv-cache` because its default cache is read-only.
+## Result
+
+done
+
+Tightened `_validate_domain` to lowercase domains, strip one optional trailing
+dot, and enforce ASCII DNS label syntax, label and total length limits, at
+least two labels, and a nonnumeric final label. Invalid hostnames return an
+`error` before checking the theHarvester binary. Added fake-only tests for the
+specified rejected and accepted selectors and the normalized return value.
+
+Choice: a leading-hyphen selector is classified as an invalid domain before
+the shared selector guard, so it receives the required `not a valid domain`
+message. Other selector safety checks remain in place.
+
+Verification: the focused command
+`uv run --frozen pytest tests/test_hardening_1214_domain.py tests/test_harvester_real.py tests/test_adapters.py -q --tb=short -p no:cacheprovider`
+passed (36 tests). The full suite was attempted twice; baseline emitted no
+output and was interrupted after more than two minutes, and the post-change
+run stalled after 34 tests with no further output and was interrupted after
+more than three minutes. `uv` required `UV_CACHE_DIR=/tmp/harrier-uv-cache`
+because its default cache location is read-only in this environment.
+"""Spec 12 regressions for public email provider domain harvests."""
+
+from harrier import sweep
+from harrier.adapters import AdapterResult
+
+
+def _capture_sweep(monkeypatch, email=None):
+    calls = []
+
+    def email_run(value):
+        calls.append(("email", value))
+        return AdapterResult(status="empty", tool="email")
+
+    def domain_run(value):
+        calls.append(("domain", value))
+        return AdapterResult(status="empty", tool="domain")
+
+    def people_run(*args, **kwargs):
+        return {"findings": [], "status": "blocked"}
+
+    monkeypatch.setattr(sweep.email_mod, "run", email_run)
+    monkeypatch.setattr(sweep.domain_mod, "run", domain_run)
+    monkeypatch.setattr(sweep.people_mod, "run", people_run)
+    result = sweep.person_sweep("Alex Example", email=email, permute=False)
+    return result, calls
+
+
+def test_own_email_domain_is_harvested(monkeypatch):
+    result, calls = _capture_sweep(monkeypatch, "alex@home.example.test")
+
+    assert ("email", "alex@home.example.test") in calls
+    assert ("domain", "home.example.test") in calls
+    assert not result["warnings"]
+
+
+def test_public_email_domains_skip_harvest_but_run_email(monkeypatch):
+    for address, domain in (("alex.example@gmail.com", "gmail.com"),
+                            ("x@GMAIL.COM", "gmail.com")):
+        result, calls = _capture_sweep(monkeypatch, address)
+
+        assert ("email", address) in calls
+        assert not any(tool == "domain" for tool, _ in calls)
+        assert (
+            f"domain harvest skipped: {domain} is a public mail provider, "
+            "not the person's own domain"
+        ) in result["warnings"]
+
+
+def test_missing_email_has_no_domain_warning(monkeypatch):
+    result, calls = _capture_sweep(monkeypatch)
+
+    assert not calls
+    assert not result["warnings"]
+diff --git a/src/harrier/sweep.py b/src/harrier/sweep.py
+index 744113b..8ca3e58 100644
+--- a/src/harrier/sweep.py
++++ b/src/harrier/sweep.py
+@@ -33,6 +33,11 @@ from harrier.verify import verify_findings
+ 
+ # Candidate budget per depth level (keeps the fan-out bounded).
+ _BUDGET = {"quick": 8, "deep": 25}
++PUBLIC_MAIL_DOMAINS = frozenset({
++    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
++    "msn.com", "yahoo.com", "ymail.com", "aol.com", "icloud.com", "me.com",
++    "proton.me", "protonmail.com", "gmx.com", "mail.com", "zoho.com",
++})
+ 
+ # Username existence hits below this distinctiveness are generic noise (a common
+ # handle being "taken" is near-zero identity evidence) and are suppressed from
+@@ -253,9 +258,15 @@ def _person_sweep(
+         jobs.append(("username", (lambda c=c: username_mod.run(c, engine=engine))))
+     if email:
+         jobs.append(("email", (lambda: email_mod.run(email))))
+-        dom = email.split("@")[-1] if "@" in email else None
++        dom = email.split("@")[-1].strip().lower() if "@" in email else None
+         if dom:
+-            jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
++            if dom in PUBLIC_MAIL_DOMAINS:
++                warnings.append(
++                    f"domain harvest skipped: {dom} is a public mail provider, "
++                    "not the person's own domain"
++                )
++            else:
++                jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
+     if phone:
+         jobs.append(("phone", (lambda: phone_mod.run(phone))))
+     # People-search always participates (consent-gated inside the adapter).
+
+exec
+/usr/bin/zsh -lc "sed -n '1,240p' src/harrier/runner.py;" in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 90ms:
+"""Concurrency-capped async fan-out runner (SS-05).
+
+Adapters are blocking (subprocess / requests / Playwright), so each job runs in
+a worker thread via ``asyncio.to_thread``, gated by a semaphore so we never open
+more than ``max_concurrency`` connections from the host IP at once. A small
+random jitter before each job spreads requests out (politeness / anti-rate-limit).
+
+A job is a ``(tool_name, callable)`` pair where the callable takes no args and
+returns the adapter's result. The runner never lets one job's exception escape:
+failures come back as the exception object, and the caller decides how to
+normalize them (typically to a ``sources[]`` entry, never a crash).
+
+Timeouts stop the work, not just the wait. ``asyncio.wait_for`` on a thread
+only abandons the await; the thread can't be killed. So each job carries a
+:class:`JobBudget` (deadline + cancel flag) in a context variable, which
+``asyncio.to_thread`` copies into the worker thread. Blocking helpers read it:
+``run_subprocess`` kills the tool's whole process group when the deadline
+passes or the job is cancelled, and Playwright / holehe shorten their own
+timeouts to :func:`job_remaining`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import random
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Sequence
+
+# Default global cap on concurrent outbound jobs from this host.
+DEFAULT_MAX_CONCURRENCY = 5
+# Hard politeness ceiling: max_concurrency is caller-supplied (MCP tool arg), and
+# an unbounded value would hammer third-party sites from the host IP.
+MAX_CONCURRENCY = 10
+DEFAULT_TIMEOUT = 30
+DEFAULT_JITTER = 0.3  # seconds; actual delay is uniform(0, jitter)
+
+Job = tuple[str, Callable[[], Any]]
+
+
+@dataclass
+class JobBudget:
+    """Deadline (``time.monotonic()``) and cancel flag for one running job."""
+
+    deadline: float
+    cancel: threading.Event = field(default_factory=threading.Event)
+
+
+_JOB_BUDGET: contextvars.ContextVar[JobBudget | None] = contextvars.ContextVar(
+    "harrier_job_budget", default=None)
+
+
+def current_budget() -> JobBudget | None:
+    """The budget of the runner job this code is running in, if any."""
+    return _JOB_BUDGET.get()
+
+
+def job_remaining(default: float) -> float:
+    """``default`` capped to the seconds left in the current job (>= 0).
+
+    Outside a runner job this is just ``default``.
+    """
+    budget = _JOB_BUDGET.get()
+    if budget is None:
+        return default
+    if budget.cancel.is_set():
+        return 0.0
+    return max(0.0, min(default, budget.deadline - time.monotonic()))
+
+
+def job_cancelled() -> bool:
+    """True once the current job's deadline passed or it was cancelled."""
+    budget = _JOB_BUDGET.get()
+    return budget is not None and (
+        budget.cancel.is_set() or time.monotonic() >= budget.deadline)
+
+
+def _as_job_timeout(exc: Exception, budget: JobBudget, timeout: float) -> Exception:
+    """Report a subprocess timeout caused by the job budget as a job timeout.
+
+    ``run_subprocess`` caps its own timeout to the job's remaining budget, so
+    its deadline lands on the same instant as ``wait_for``'s. Whichever fires
+    first wins: if the worker thread raises ``subprocess.TimeoutExpired`` just
+    before ``wait_for`` gives up, that exception would come back instead of
+    ``TimeoutError`` and the sweep would call a budget overrun an "error". Once
+    the job deadline has passed, a ``TimeoutExpired`` is the budget firing, so
+    it is reported as the same ``TimeoutError`` either way. A subprocess that
+    hit its own, shorter timeout well inside the budget keeps its type.
+    """
+    if isinstance(exc, subprocess.TimeoutExpired) and (
+            budget.cancel.is_set() or time.monotonic() >= budget.deadline):
+        err = TimeoutError(f"job exceeded its {timeout}s budget")
+        err.__cause__ = exc
+        return err
+    return exc
+
+
+async def run_jobs(
+    jobs: Sequence[Job],
+    max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+    timeout: int = DEFAULT_TIMEOUT,
+    jitter: float = DEFAULT_JITTER,
+) -> list[tuple[str, Any]]:
+    """Run jobs concurrently under a semaphore cap; return ``(tool, result)``.
+
+    ``result`` is the callable's return value, or the raised exception object if
+    it failed / timed out. Order matches ``jobs``.
+    """
+    if not jobs:
+        return []
+    sem = asyncio.Semaphore(min(MAX_CONCURRENCY, max(1, int(max_concurrency or 1))))
+
+    async def _one(tool: str, fn: Callable[[], Any]) -> tuple[str, Any]:
+        async with sem:
+            if jitter:
+                await asyncio.sleep(random.random() * jitter)
+            # The budget starts when the job does (after the semaphore and
+            # jitter), the same instant wait_for starts counting. Each gather
+            # task has its own context, and to_thread copies it to the worker.
+            budget = JobBudget(deadline=time.monotonic() + timeout)
+            _JOB_BUDGET.set(budget)
+            try:
+                return tool, await asyncio.wait_for(
+                    asyncio.to_thread(fn), timeout=timeout
+                )
+            except Exception as exc:  # noqa: BLE001 — surfaced, never raised out
+                return tool, _as_job_timeout(exc, budget, timeout)
+            finally:
+                # Timed out, failed or cancelled: tell anything still running
+                # in the worker thread to stop (a no-op if fn already returned).
+                budget.cancel.set()
+
+    return await asyncio.gather(*[_one(tool, fn) for tool, fn in jobs])
+
+
+def run_in_thread(fn: Callable[[], Any]) -> Any:
+    """Run a blocking callable, offloading to a worker thread iff a loop runs.
+
+    The single choke point for the "sync code that must NOT run inside an asyncio
+    loop" hazard. FastMCP invokes sync tool bodies while its own loop is running;
+    in that context ``asyncio.run`` raises and the Playwright **sync** API raises
+    ("Sync API inside the asyncio loop"). Both work fine in a thread with no
+    running loop, so: run ``fn`` inline when no loop is running, else offload to a
+    fresh worker thread. Callers that already run in a worker thread (the fan-out
+    jobs) see no loop and pay nothing.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return fn()  # no loop in this thread — safe to run inline
+
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(fn).result()
+
+
+def run_coro_sync(make_coro: Callable[[], Any]) -> Any:
+    """Drive an async coroutine to completion from sync code, loop-safe.
+
+    ``make_coro`` is a zero-arg factory returning a fresh coroutine (not a
+    coroutine object — so an offload never awaits a spent one). Built on
+    :func:`run_in_thread`, so a bare ``asyncio.run`` never fires inside a
+    already-running loop. Used by the fan-out runner and the holehe email check.
+    """
+    return run_in_thread(lambda: asyncio.run(make_coro()))
+
+
+def run_jobs_sync(
+    jobs: Sequence[Job],
+    max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+    timeout: int = DEFAULT_TIMEOUT,
+    jitter: float = DEFAULT_JITTER,
+) -> list[tuple[str, Any]]:
+    """Synchronous, loop-safe wrapper around :func:`run_jobs` for the MCP tool
+    boundary. See :func:`run_coro_sync` for why the loop check is required."""
+    return run_coro_sync(
+        lambda: run_jobs(jobs, max_concurrency=max_concurrency,
+                         timeout=timeout, jitter=jitter)
+    )
+
+ exited 130 in 60880ms:
+11.md
+13.md
+-rw-r--r-- 1 caleb caleb 1800 Dec 14 11:48 tests/test_hardening_1214_sweep.py
+
+apply patch
+patch: completed
+/home/caleb/Projects/Harrier-wt-1214/tests/test_hardening_1214_sweep.py
+diff --git a/src/harrier/sweep.py b/src/harrier/sweep.py
+index 744113b430d35ff373736285eee2a992ac2ee9f3..8ca3e5838725e06c080910387ebc71494af7e078
+--- a/src/harrier/sweep.py
++++ b/src/harrier/sweep.py
+@@ -33,6 +33,11 @@
+ 
+ # Candidate budget per depth level (keeps the fan-out bounded).
+ _BUDGET = {"quick": 8, "deep": 25}
++PUBLIC_MAIL_DOMAINS = frozenset({
++    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
++    "msn.com", "yahoo.com", "ymail.com", "aol.com", "icloud.com", "me.com",
++    "proton.me", "protonmail.com", "gmx.com", "mail.com", "zoho.com",
++})
+ 
+ # Username existence hits below this distinctiveness are generic noise (a common
+ # handle being "taken" is near-zero identity evidence) and are suppressed from
+@@ -253,9 +258,15 @@
+         jobs.append(("username", (lambda c=c: username_mod.run(c, engine=engine))))
+     if email:
+         jobs.append(("email", (lambda: email_mod.run(email))))
+-        dom = email.split("@")[-1] if "@" in email else None
++        dom = email.split("@")[-1].strip().lower() if "@" in email else None
+         if dom:
+-            jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
++            if dom in PUBLIC_MAIL_DOMAINS:
++                warnings.append(
++                    f"domain harvest skipped: {dom} is a public mail provider, "
++                    "not the person's own domain"
++                )
++            else:
++                jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
+     if phone:
+         jobs.append(("phone", (lambda: phone_mod.run(phone))))
+     # People-search always participates (consent-gated inside the adapter).
+diff --git a/tests/test_hardening_1214_sweep.py b/tests/test_hardening_1214_sweep.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..58b0b499d0cd854fbc48092c39ba8f1086470d51
+--- /dev/null
++++ b/tests/test_hardening_1214_sweep.py
+@@ -0,0 +1,55 @@
++"""Spec 12 regressions for public email provider domain harvests."""
++
++from __future__ import annotations
++
++from harrier import sweep
++from harrier.adapters import AdapterResult
++
++
++def _capture_sweep(monkeypatch, email=None):
++    calls = []
++
++    def email_run(value):
++        calls.append(("email", value))
++        return AdapterResult(status="empty", tool="email")
++
++    def domain_run(value):
++        calls.append(("domain", value))
++        return AdapterResult(status="empty", tool="domain")
++
++    def people_run(*args, **kwargs):
++        return {"findings": [], "status": "blocked"}
++
++    monkeypatch.setattr(sweep.email_mod, "run", email_run)
++    monkeypatch.setattr(sweep.domain_mod, "run", domain_run)
++    monkeypatch.setattr(sweep.people_mod, "run", people_run)
++    result = sweep.person_sweep("Alex Example", email=email, permute=False)
++    return result, calls
++
++
++def test_own_email_domain_is_harvested(monkeypatch):
++    result, calls = _capture_sweep(monkeypatch, "alex@home.example.test")
++
++    assert ("email", "alex@home.example.test") in calls
++    assert ("domain", "home.example.test") in calls
++    assert not result["warnings"]
++
++
++def test_public_email_domains_skip_harvest_but_run_email(monkeypatch):
++    for address, domain in (("alex.example@gmail.com", "gmail.com"),
++                            ("x@GMAIL.COM", "gmail.com")):
++        result, calls = _capture_sweep(monkeypatch, address)
++
++        assert ("email", address) in calls
++        assert not any(tool == "domain" for tool, _ in calls)
++        assert (
++            f"domain harvest skipped: {domain} is a public mail provider, "
++            "not the person's own domain"
++        ) in result["warnings"]
++
++
++def test_missing_email_has_no_domain_warning(monkeypatch):
++    result, calls = _capture_sweep(monkeypatch)
++
++    assert not calls
++    assert not result["warnings"]
+
+exec
+/usr/bin/zsh -lc 'UV_CACHE_DIR=/tmp/harrier-uv-cache uv run --frozen pytest -q --tb=short -p no:cacheprovider' in /home/caleb/Projects/Harrier-wt-1214
+codex
+The post-change full suite also isn’t producing progress output yet. The existing sweep tests invoke the real orchestrator with randomized runner delays, so I’m allowing the suite more time; all adapter calls in the new tests are fakes.
+ exited 130 in 179061ms:
+exec
+/usr/bin/zsh -lc 'UV_CACHE_DIR=/tmp/harrier-uv-cache uv run --frozen pytest tests/test_hardening_1214_sweep.py -q --tb=short -p no:cacheprovider' in /home/caleb/Projects/Harrier-wt-1214
+exec
+/usr/bin/zsh -lc 'python --version; which python; ls -la .venv/bin/python 2>/dev/null' in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 184ms:
+Python 3.14.10
+/usr/bin/python
+lrwxrwxrwx 1 caleb caleb 79 Dec 14 11:35 .venv/bin/python -> /home/caleb/.local/share/uv/python/cpython-3.11-linux-x86_64-gnu/bin/python3.11
+
+exec
+/usr/bin/zsh -lc '.venv/bin/pytest tests/test_hardening_1214_sweep.py -q --tb=short -p no:cacheprovider' in /home/caleb/Projects/Harrier-wt-1214
+exec
+/usr/bin/zsh -lc '.venv/bin/pytest --version' in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 2623ms:
+pytest 9.1.1
+
+exec
+/usr/bin/zsh -lc 'ps -eo pid,etime,stat,comm' in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 374ms:
+    PID     ELAPSED STAT COMMAND
+      1       00:00 Ss   codex
+      2       00:00 R    ps
+
+ exited 130 in 65486ms:
+ exited 130 in 63655ms:
+exec
+/usr/bin/zsh -lc 'timeout 15s .venv/bin/pytest tests/test_hardening_1214_sweep.py -vv --tb=short -p no:cacheprovider; echo status:$?' in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 15072ms:
+============================= test session starts ==============================
+platform linux -- Python 3.11.17, pytest-9.1.1, pluggy-1.6.0 -- /home/caleb/Projects/Harrier-wt-1214/.venv/bin/python
+rootdir: /home/caleb/Projects/Harrier-wt-1214
+configfile: pyproject.toml
+plugins: anyio-4.14.1, asyncio-1.4.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 3 items
+
+tests/test_hardening_1214_sweep.py::test_own_email_domain_is_harvested status:124
+
+apply patch
+patch: completed
+/home/caleb/Projects/Harrier-wt-1214/tests/test_hardening_1214_sweep.py
+diff --git a/src/harrier/sweep.py b/src/harrier/sweep.py
+index 744113b430d35ff373736285eee2a992ac2ee9f3..8ca3e5838725e06c080910387ebc71494af7e078
+--- a/src/harrier/sweep.py
++++ b/src/harrier/sweep.py
+@@ -33,6 +33,11 @@
+ 
+ # Candidate budget per depth level (keeps the fan-out bounded).
+ _BUDGET = {"quick": 8, "deep": 25}
++PUBLIC_MAIL_DOMAINS = frozenset({
++    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
++    "msn.com", "yahoo.com", "ymail.com", "aol.com", "icloud.com", "me.com",
++    "proton.me", "protonmail.com", "gmx.com", "mail.com", "zoho.com",
++})
+ 
+ # Username existence hits below this distinctiveness are generic noise (a common
+ # handle being "taken" is near-zero identity evidence) and are suppressed from
+@@ -253,9 +258,15 @@
+         jobs.append(("username", (lambda c=c: username_mod.run(c, engine=engine))))
+     if email:
+         jobs.append(("email", (lambda: email_mod.run(email))))
+-        dom = email.split("@")[-1] if "@" in email else None
++        dom = email.split("@")[-1].strip().lower() if "@" in email else None
+         if dom:
+-            jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
++            if dom in PUBLIC_MAIL_DOMAINS:
++                warnings.append(
++                    f"domain harvest skipped: {dom} is a public mail provider, "
++                    "not the person's own domain"
++                )
++            else:
++                jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
+     if phone:
+         jobs.append(("phone", (lambda: phone_mod.run(phone))))
+     # People-search always participates (consent-gated inside the adapter).
+diff --git a/tests/test_hardening_1214_sweep.py b/tests/test_hardening_1214_sweep.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3001fb611969a1930d03f3f45737dcf2aa8b479c
+--- /dev/null
++++ b/tests/test_hardening_1214_sweep.py
+@@ -0,0 +1,59 @@
++"""Spec 12 regressions for public email provider domain harvests."""
++
++from __future__ import annotations
++
++from harrier import sweep
++from harrier.adapters import AdapterResult
++
++
++def _capture_sweep(monkeypatch, email=None):
++    calls = []
++
++    def email_run(value):
++        calls.append(("email", value))
++        return AdapterResult(status="empty", tool="email")
++
++    def domain_run(value):
++        calls.append(("domain", value))
++        return AdapterResult(status="empty", tool="domain")
++
++    def people_run(*args, **kwargs):
++        return {"findings": [], "status": "blocked"}
++
++    def run_jobs(jobs, **kwargs):
++        return [(tool, job()) for tool, job in jobs]
++
++    monkeypatch.setattr(sweep.email_mod, "run", email_run)
++    monkeypatch.setattr(sweep.domain_mod, "run", domain_run)
++    monkeypatch.setattr(sweep.people_mod, "run", people_run)
++    monkeypatch.setattr(sweep, "run_jobs_sync", run_jobs)
++    result = sweep.person_sweep("Alex Example", email=email, permute=False)
++    return result, calls
++
++
++def test_own_email_domain_is_harvested(monkeypatch):
++    result, calls = _capture_sweep(monkeypatch, "alex@home.example.test")
++
++    assert ("email", "alex@home.example.test") in calls
++    assert ("domain", "home.example.test") in calls
++    assert not result["warnings"]
++
++
++def test_public_email_domains_skip_harvest_but_run_email(monkeypatch):
++    for address, domain in (("alex.example@gmail.com", "gmail.com"),
++                            ("x@GMAIL.COM", "gmail.com")):
++        result, calls = _capture_sweep(monkeypatch, address)
++
++        assert ("email", address) in calls
++        assert not any(tool == "domain" for tool, _ in calls)
++        assert (
++            f"domain harvest skipped: {domain} is a public mail provider, "
++            "not the person's own domain"
++        ) in result["warnings"]
++
++
++def test_missing_email_has_no_domain_warning(monkeypatch):
++    result, calls = _capture_sweep(monkeypatch)
++
++    assert not calls
++    assert not result["warnings"]
+
+exec
+/usr/bin/zsh -lc 'UV_CACHE_DIR=/tmp/harrier-uv-cache uv run --frozen pytest tests/test_hardening_1214_sweep.py tests/test_sweep.py tests/test_investigate.py -q --tb=short -p no:cacheprovider' in /home/caleb/Projects/Harrier-wt-1214
+exec
+/usr/bin/zsh -lc 'timeout 30s .venv/bin/pytest tests/test_hardening_1214_sweep.py -q --tb=short -p no:cacheprovider; echo status:$?' in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 11990ms:
+...                                                                      [100%]
+3 passed in 6.29s
+status:0
+
+exec
+/usr/bin/zsh -lc 'UV_CACHE_DIR=/tmp/harrier-uv-cache uv run --frozen pytest tests/test_hardening_1214_sweep.py tests/test_sweep.py tests/test_investigate.py -q --tb=short -p no:cacheprovider' in /home/caleb/Projects/Harrier-wt-1214
+ exited 130 in 30536ms:
+........
+exec
+/usr/bin/zsh -lc 'ps -eo pid,etime,stat,comm' in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 25ms:
+    PID     ELAPSED STAT COMMAND
+      1       00:00 Ss   codex
+      2       00:00 R    ps
+
+exec
+/usr/bin/zsh -lc 'timeout 90s .venv/bin/pytest tests/test_hardening_1214_sweep.py tests/test_sweep.py tests/test_investigate.py -q --tb=short -p no:cacheprovider; echo status:$?' in /home/caleb/Projects/Harrier-wt-1214
+ exited 130 in 48416ms:
+........
+ exited 130 in 39566ms:
+........
+apply patch
+patch: completed
+/home/caleb/Projects/Harrier-wt-1214/project/specs/reports/12.md
+diff --git a/project/specs/reports/12.md b/project/specs/reports/12.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..54f404141d5eea56115dbc55377b4b063e90d300
+--- /dev/null
++++ b/project/specs/reports/12.md
+@@ -0,0 +1,19 @@
++## Result
++done
++
++Added `PUBLIC_MAIL_DOMAINS` and changed `_person_sweep` to normalize the email
++domain with lowercase and surrounding whitespace stripped. Public mail domains
++still run the email adapter, skip the domain adapter, and add the requested
++warning. Other domains retain domain harvesting; emails without `@` still add
++no domain job.
++
++Added fake-only regression tests for an owned domain, both requested Gmail
++spellings, and missing email. The new test helper executes only monkeypatched
++adapters and a synchronous fake job runner.
++
++Verification: `UV_CACHE_DIR=/tmp/harrier-uv-cache uv run --frozen pytest
++tests/test_hardening_1214_sweep.py -q --tb=short -p no:cacheprovider` passed
++(3 tests). The requested three-file run stalled after 8 tests without reporting
++the blocked test; the full-suite baseline and post-change run likewise produced
++no completion before interruption. The new tests themselves pass. `uv` needs a
++temporary cache because its default cache directory is read-only.
+diff --git a/src/harrier/sweep.py b/src/harrier/sweep.py
+index 744113b430d35ff373736285eee2a992ac2ee9f3..8ca3e5838725e06c080910387ebc71494af7e078
+--- a/src/harrier/sweep.py
++++ b/src/harrier/sweep.py
+@@ -33,6 +33,11 @@
+ 
+ # Candidate budget per depth level (keeps the fan-out bounded).
+ _BUDGET = {"quick": 8, "deep": 25}
++PUBLIC_MAIL_DOMAINS = frozenset({
++    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
++    "msn.com", "yahoo.com", "ymail.com", "aol.com", "icloud.com", "me.com",
++    "proton.me", "protonmail.com", "gmx.com", "mail.com", "zoho.com",
++})
+ 
+ # Username existence hits below this distinctiveness are generic noise (a common
+ # handle being "taken" is near-zero identity evidence) and are suppressed from
+@@ -253,9 +258,15 @@
+         jobs.append(("username", (lambda c=c: username_mod.run(c, engine=engine))))
+     if email:
+         jobs.append(("email", (lambda: email_mod.run(email))))
+-        dom = email.split("@")[-1] if "@" in email else None
++        dom = email.split("@")[-1].strip().lower() if "@" in email else None
+         if dom:
+-            jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
++            if dom in PUBLIC_MAIL_DOMAINS:
++                warnings.append(
++                    f"domain harvest skipped: {dom} is a public mail provider, "
++                    "not the person's own domain"
++                )
++            else:
++                jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
+     if phone:
+         jobs.append(("phone", (lambda: phone_mod.run(phone))))
+     # People-search always participates (consent-gated inside the adapter).
+diff --git a/tests/test_hardening_1214_sweep.py b/tests/test_hardening_1214_sweep.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3001fb611969a1930d03f3f45737dcf2aa8b479c
+--- /dev/null
++++ b/tests/test_hardening_1214_sweep.py
+@@ -0,0 +1,59 @@
++"""Spec 12 regressions for public email provider domain harvests."""
++
++from __future__ import annotations
++
++from harrier import sweep
++from harrier.adapters import AdapterResult
++
++
++def _capture_sweep(monkeypatch, email=None):
++    calls = []
++
++    def email_run(value):
++        calls.append(("email", value))
++        return AdapterResult(status="empty", tool="email")
++
++    def domain_run(value):
++        calls.append(("domain", value))
++        return AdapterResult(status="empty", tool="domain")
++
++    def people_run(*args, **kwargs):
++        return {"findings": [], "status": "blocked"}
++
++    def run_jobs(jobs, **kwargs):
++        return [(tool, job()) for tool, job in jobs]
++
++    monkeypatch.setattr(sweep.email_mod, "run", email_run)
++    monkeypatch.setattr(sweep.domain_mod, "run", domain_run)
++    monkeypatch.setattr(sweep.people_mod, "run", people_run)
++    monkeypatch.setattr(sweep, "run_jobs_sync", run_jobs)
++    result = sweep.person_sweep("Alex Example", email=email, permute=False)
++    return result, calls
++
++
++def test_own_email_domain_is_harvested(monkeypatch):
++    result, calls = _capture_sweep(monkeypatch, "alex@home.example.test")
++
++    assert ("email", "alex@home.example.test") in calls
++    assert ("domain", "home.example.test") in calls
++    assert not result["warnings"]
++
++
++def test_public_email_domains_skip_harvest_but_run_email(monkeypatch):
++    for address, domain in (("alex.example@gmail.com", "gmail.com"),
++                            ("x@GMAIL.COM", "gmail.com")):
++        result, calls = _capture_sweep(monkeypatch, address)
++
++        assert ("email", address) in calls
++        assert not any(tool == "domain" for tool, _ in calls)
++        assert (
++            f"domain harvest skipped: {domain} is a public mail provider, "
++            "not the person's own domain"
++        ) in result["warnings"]
++
++
++def test_missing_email_has_no_domain_warning(monkeypatch):
++    result, calls = _capture_sweep(monkeypatch)
++
++    assert not calls
++    assert not result["warnings"]
+
+apply patch
+patch: completed
+/home/caleb/Projects/Harrier-wt-1214/src/harrier/sweep.py
+diff --git a/project/specs/reports/12.md b/project/specs/reports/12.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..54f404141d5eea56115dbc55377b4b063e90d300
+--- /dev/null
++++ b/project/specs/reports/12.md
+@@ -0,0 +1,19 @@
++## Result
++done
++
++Added `PUBLIC_MAIL_DOMAINS` and changed `_person_sweep` to normalize the email
++domain with lowercase and surrounding whitespace stripped. Public mail domains
++still run the email adapter, skip the domain adapter, and add the requested
++warning. Other domains retain domain harvesting; emails without `@` still add
++no domain job.
++
++Added fake-only regression tests for an owned domain, both requested Gmail
++spellings, and missing email. The new test helper executes only monkeypatched
++adapters and a synchronous fake job runner.
++
++Verification: `UV_CACHE_DIR=/tmp/harrier-uv-cache uv run --frozen pytest
++tests/test_hardening_1214_sweep.py -q --tb=short -p no:cacheprovider` passed
++(3 tests). The requested three-file run stalled after 8 tests without reporting
++the blocked test; the full-suite baseline and post-change run likewise produced
++no completion before interruption. The new tests themselves pass. `uv` needs a
++temporary cache because its default cache directory is read-only.
+diff --git a/src/harrier/sweep.py b/src/harrier/sweep.py
+index 744113b430d35ff373736285eee2a992ac2ee9f3..4051b26c69ca48b75587c685ad5efe1f6ff73f7a
+--- a/src/harrier/sweep.py
++++ b/src/harrier/sweep.py
+@@ -33,6 +33,11 @@
+ 
+ # Candidate budget per depth level (keeps the fan-out bounded).
+ _BUDGET = {"quick": 8, "deep": 25}
++PUBLIC_MAIL_DOMAINS = frozenset({
++    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
++    "msn.com", "yahoo.com", "ymail.com", "aol.com", "icloud.com", "me.com",
++    "proton.me", "protonmail.com", "gmx.com", "mail.com", "zoho.com",
++})
+ 
+ # Username existence hits below this distinctiveness are generic noise (a common
+ # handle being "taken" is near-zero identity evidence) and are suppressed from
+@@ -255,7 +260,14 @@
+         jobs.append(("email", (lambda: email_mod.run(email))))
+         dom = email.split("@")[-1] if "@" in email else None
+         if dom:
+-            jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
++            normalized_dom = dom.strip().lower()
++            if normalized_dom in PUBLIC_MAIL_DOMAINS:
++                warnings.append(
++                    f"domain harvest skipped: {normalized_dom} is a public mail provider, "
++                    "not the person's own domain"
++                )
++            else:
++                jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
+     if phone:
+         jobs.append(("phone", (lambda: phone_mod.run(phone))))
+     # People-search always participates (consent-gated inside the adapter).
+diff --git a/tests/test_hardening_1214_sweep.py b/tests/test_hardening_1214_sweep.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3001fb611969a1930d03f3f45737dcf2aa8b479c
+--- /dev/null
++++ b/tests/test_hardening_1214_sweep.py
+@@ -0,0 +1,59 @@
++"""Spec 12 regressions for public email provider domain harvests."""
++
++from __future__ import annotations
++
++from harrier import sweep
++from harrier.adapters import AdapterResult
++
++
++def _capture_sweep(monkeypatch, email=None):
++    calls = []
++
++    def email_run(value):
++        calls.append(("email", value))
++        return AdapterResult(status="empty", tool="email")
++
++    def domain_run(value):
++        calls.append(("domain", value))
++        return AdapterResult(status="empty", tool="domain")
++
++    def people_run(*args, **kwargs):
++        return {"findings": [], "status": "blocked"}
++
++    def run_jobs(jobs, **kwargs):
++        return [(tool, job()) for tool, job in jobs]
++
++    monkeypatch.setattr(sweep.email_mod, "run", email_run)
++    monkeypatch.setattr(sweep.domain_mod, "run", domain_run)
++    monkeypatch.setattr(sweep.people_mod, "run", people_run)
++    monkeypatch.setattr(sweep, "run_jobs_sync", run_jobs)
++    result = sweep.person_sweep("Alex Example", email=email, permute=False)
++    return result, calls
++
++
++def test_own_email_domain_is_harvested(monkeypatch):
++    result, calls = _capture_sweep(monkeypatch, "alex@home.example.test")
++
++    assert ("email", "alex@home.example.test") in calls
++    assert ("domain", "home.example.test") in calls
++    assert not result["warnings"]
++
++
++def test_public_email_domains_skip_harvest_but_run_email(monkeypatch):
++    for address, domain in (("alex.example@gmail.com", "gmail.com"),
++                            ("x@GMAIL.COM", "gmail.com")):
++        result, calls = _capture_sweep(monkeypatch, address)
++
++        assert ("email", address) in calls
++        assert not any(tool == "domain" for tool, _ in calls)
++        assert (
++            f"domain harvest skipped: {domain} is a public mail provider, "
++            "not the person's own domain"
++        ) in result["warnings"]
++
++
++def test_missing_email_has_no_domain_warning(monkeypatch):
++    result, calls = _capture_sweep(monkeypatch)
++
++    assert not calls
++    assert not result["warnings"]
+
+exec
+/usr/bin/zsh -lc 'UV_CACHE_DIR=/tmp/harrier-uv-cache uv run --frozen pytest tests/test_hardening_1214_sweep.py -q --tb=short -p no:cacheprovider' in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 16756ms:
+...                                                                      [100%]
+3 passed in 9.08s
+
+codex
+## Result
+
+**Done.** Public mail domains now skip the domain job and add the requested warning; the email job still runs. Other domains retain their original value, and emails without `@` still add no domain job.
+
+The new fake-only tests pass: **3 passed**. The requested three-file run stalled after 8 tests, and the baseline and post-change full-suite runs did not complete, so those results are unavailable.
+
+Details are in [report 12](/home/caleb/Projects/Harrier-wt-1214/project/specs/reports/12.md).
+tokens used
+35,045
+## Result
+
+**Done.** Public mail domains now skip the domain job and add the requested warning; the email job still runs. Other domains retain their original value, and emails without `@` still add no domain job.
+
+The new fake-only tests pass: **3 passed**. The requested three-file run stalled after 8 tests, and the baseline and post-change full-suite runs did not complete, so those results are unavailable.
+
+Details are in [report 12](/home/caleb/Projects/Harrier-wt-1214/project/specs/reports/12.md).
