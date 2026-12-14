@@ -68,7 +68,8 @@ bash.exe.stackdump
 # ---------------------------------------------------------------------------
 # Internal / dark-factory / Forge tooling (not part of the public repo)
 # ---------------------------------------------------------------------------
-docs/
+/docs/*
+!/docs/ROADMAP.md
 forge-project.json
 .forge/
 forge-*.json
