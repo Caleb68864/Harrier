@@ -1,0 +1,13 @@
+........................................................................ [ 24%]
+........................................................................ [ 49%]
+....................................................................F... [ 74%]
+........................................................................ [ 98%]
+...                                                                      [100%]
+=================================== FAILURES ===================================
+_ test_real_chromium_never_connects_on_its_own[with-proxy-killswitch-local-chromium] _
+tests/test_render_pinning.py:501: in test_real_chromium_never_connects_on_its_own
+    assert "Lives in Springfield" in html
+E   assert 'Lives in Springfield' in '<html><head><title>Alice Wademan</title><script src="http://cdn.example/app.js"></script></head><body><h1>Alice Wademan</h1><div id="loc"></div></body></html>'
+=========================== short test summary info ============================
+FAILED tests/test_render_pinning.py::test_real_chromium_never_connects_on_its_own[with-proxy-killswitch-local-chromium]
+1 failed, 290 passed in 106.84s (0:01:46)

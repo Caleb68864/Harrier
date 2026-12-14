@@ -1,0 +1,870 @@
+OpenAI Codex v0.177.4
+--------
+workdir: /home/caleb/Projects/Harrier-wt-1214
+model: gpt-6-luna
+provider: openai
+approval: on-request
+sandbox: workspace-write [workdir, /tmp, $TMPDIR]
+reasoning effort: medium
+reasoning summaries: none
+session id: 01a275a2-5efe-7760-b604-3976f440227d
+--------
+user
+# Standing rules for every Luna spec run
+
+You implement exactly one spec (below the divider) in the Harrier repository (this working
+directory), a Python OSINT MCP server. You run unattended; nobody can answer questions. When
+something is ambiguous choose the smaller, safer reading and record the choice in your report.
+
+## Hard limits
+- Other agents edit this same directory on other specs. Edit/create only the paths under
+  "Allowed files" plus your report `project/specs/reports/NN.md` (NN = your spec number; write a
+  `## Result` section starting with `done` or `partial`). Never touch other files.
+- Do not edit `docs/ROADMAP.md`, `README.md`, `pyproject.toml`, `uv.lock`, or `.github/`.
+- No network access, no new dependencies, no git commands that write.
+- Tests must use fakes only. Never run a real OSINT lookup (no sherlock/maigret/theHarvester/
+  PhoneInfoga/holehe runs, no real people, domains, emails or phone numbers). Use obviously fake
+  data: names like "Alex Example", domains ending `.example.test`, phone `+15550100`.
+- Never weaken, skip, xfail or delete an existing test. If an existing test fails because of your
+  change, fix your change (or, if the old behaviour is deliberately replaced by the spec, update
+  only that assertion and say so in the report).
+- Every fix needs a new test that FAILS on the old code. Put new tests in the file the spec names.
+- Do not start work that belongs to another spec.
+
+## Running tests
+`uv run --frozen pytest <paths> -q --tb=short -p no:cacheprovider`. Run focused tests while
+developing; run the complete suite once before finishing (take a baseline first; the suite is
+about 260 tests and takes ~40 s).
+
+## Style
+Python >=3.11, `from __future__ import annotations`, match neighbouring code, small functions,
+no speculative abstractions.
+
+
+---
+
+# Spec 13 - domain_harvest rejects non-hostnames (O39)
+
+Task: L13
+Depends: none
+Verify: tests/test_hardening_1214_domain.py tests/test_harvester_real.py tests/test_adapters.py
+Requires: tests/test_hardening_1214_domain.py
+
+Allowed files: `src/harrier/adapters/domain.py`, `tests/test_hardening_1214_domain.py` (new).
+Read first: `_validate_domain` and `run` in `src/harrier/adapters/domain.py`.
+
+`_validate_domain` only requires a dot after `validate_selector`. Tighten it, keeping its
+behaviour of lower-casing and returning the domain, and raising `SelectorError` with a clear
+message (`not a valid domain: ...`). Accept only: total length <= 253 after dropping one
+optional trailing dot (which is stripped from the returned value); at least two labels; each
+label 1-63 chars of ASCII letters, digits or hyphens, not starting or ending with a hyphen;
+final label not all digits (this rejects IPv4 literals like `10.0.0.1`). Reject empty labels
+(`a..b`), and IPv6 (colons are already rejected). Internationalised names must be given in
+punycode (`xn--`), which already satisfies the rule.
+Tests (call `domain.run` with fakes; no theHarvester run: make sure rejection happens before
+the binary lookup, and for accepted inputs monkeypatch `binary_available` to False so the result
+is `unavailable`, not a run):
+1. rejected with status `error`: `10.0.0.1`, `a..b.test`, `-x.example.test`, `x-.example.test`,
+   `localhost`, `a.123`, a 64-char label, a 254-char name.
+2. accepted (status `unavailable` when binary missing): `home.example.test`, `EXAMPLE.test`,
+   `xn--bcher-kva.example.test`, `home.example.test.` (trailing dot).
+3. `_validate_domain("EXAMPLE.test.")` returns `"example.test"`.
+Out of scope: sources validation, the harvester run, other adapters.
+
+codex
+I’ll inspect the domain adapter and repository guidance, then add the narrowly scoped hostname validation and fake-only tests. I’ll take the required test baseline before editing and report any baseline failures separately.
+exec
+/usr/bin/zsh -lc "sed -n '1,240p' src/harrier/adapters/domain.py && rg --files -g 'AGENTS.md' -g 'test_hardening_1214_domain.py' -g 'test_harvester_real.py' -g 'test_adapters.py' -g 'pyproject.toml'" in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 0ms:
+"""Domain adapter — theHarvester via subprocess.
+
+theHarvester enumerates emails, subdomains and hosts for a domain from free
+sources. It has no stable pip entrypoint on this host, so if the `theHarvester`
+binary is absent the adapter degrades to ``status="unavailable"``. It never
+raises into the sweep.
+
+Invocation: ``theHarvester -d <domain> -b <FREE_SOURCES> -f <tmp.json>`` then
+parse the JSON report (``-f`` writes ``<name>.json``). Never ``-b all``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+
+from harrier.adapters import (
+    log_outcome,
+    AdapterResult,
+    SelectorError,
+    binary_available,
+    exit_failure_reason,
+    run_subprocess,
+    validate_selector,
+)
+from harrier.schema import Finding
+
+TOOL = "domain"
+HARVESTER_BIN = "theHarvester"
+
+# Free, keyless passive sources only (legal constraint: free public sources).
+# ``-b all`` would include API-key / paid-tier modules (shodan, hunter, censys,
+# securitytrails, ...) and search-engine scrapers; pin an explicit allowlist so
+# the constraint holds by construction. Certificate-transparency + passive-DNS
+# sources that answer without a key.
+#
+# Checked against theHarvester 4.11.1 (GitHub release, 2026-06-03; the PyPI
+# "theHarvester" package is a stale 0.0.1 from 2019): every name below is in
+# ``Core.get_supportedengines()`` and needs no API key (hackertarget takes an
+# optional key but works without one). ``anubis`` and ``threatminer`` were
+# dropped: 4.11.1 has no such modules, and theHarvester rejects the whole
+# ``-b`` list ("Invalid source", exit 1) if any one name is unknown. Names are
+# matched case-sensitively. Re-check when moving to another version.
+#
+# Second pass (4.11.1 source, ``theHarvester/discovery/*.py`` and the
+# dispatch in ``__main__.py``). Each module below reads no key (none appears
+# in ``api-keys.yaml`` or calls ``Core.*_key()``) and only queries a
+# third-party dataset; nothing is sent to the target's own hosts:
+#   commoncrawl      DROPPED (owner, 2026-11-21): index.commoncrawl.org CDX
+#                    (3 fixed 2023-24 indexes). Real run on kernel.org: 109 s
+#                    alone for 0 hosts (the index answered 504 Gateway
+#                    Time-out), and it pushed whole runs to 100-139 s, past
+#                    the budget (a timeout returns nothing).
+#   robtex           added: freeapi.robtex.com passive DNS forward/reverse
+#                    -> hostnames (rrname, CNAME targets) and A-record IPs
+#   subdomaincenter  added: api.subdomain.center -> list of subdomains
+#   thc              added: ip.thc.org subdomain download -> hostnames
+#   threatcrowd      EXCLUDED (owner, 2026-11-16): keyless and passive, but
+#                    4.11.1 calls it over plain http (ci-www.threatcrowd.org),
+#                    so the target domain would cross the network
+#                    unencrypted; the service may also no longer be running.
+#   waybackarchive   added: web.archive.org CDX -> hostnames seen in
+#                    archived URLs
+#   shodanInternetDB EXCLUDED: keyless, but it first resolves the target
+#                    with ``socket.getaddrinfo`` (a live DNS lookup that
+#                    reaches the target's nameservers) before asking
+#                    internetdb.shodan.io about each IP. Not a pure
+#                    third-party lookup. Also mixed-case, which
+#                    ``_validate_sources`` (lowercases input) can't match.
+HARVESTER_VERSION_CHECKED = "4.11.1"
+# One theHarvester run queries every source above; a timeout returns nothing
+# at all, so the budget must cover the slowest (thc can wait 60 s and retry).
+HARVEST_TIMEOUT = 120
+FREE_SOURCES = (
+    "certspotter", "crtsh", "hackertarget", "otx", "rapiddns", "robtex",
+    "subdomaincenter", "thc", "urlscan", "waybackarchive",
+)
+
+
+def _harvester_env(tmp: str) -> dict[str, str]:
+    """The environment theHarvester runs in: ours, with a HOME Harrier owns.
+
+    Decided by agent 2026-11-21 (roadmap O30). 4.11.1 has no config-dir
+    option; through ``expanduser`` it writes ``~/.theHarvester/`` (default
+    ``api-keys.yaml``/``proxies.yaml``) and keeps a history of every domain
+    searched in ``~/.local/share/theHarvester/stash.sqlite``. By default HOME
+    is a directory inside the run's temp dir, so nothing is left behind (the
+    keyless sources need no keys file). ``HARRIER_HARVESTER_HOME=<dir>`` uses
+    that directory instead (created if missing, kept); set it to your real
+    home to get the old behaviour.
+    """
+    home = os.environ.get("HARRIER_HARVESTER_HOME") or os.path.join(tmp, "home")
+    os.makedirs(home, exist_ok=True)
+    return {**os.environ, "HOME": home}
+
+
+def _validate_sources(sources) -> str:
+    """Return a comma-joined subset of FREE_SOURCES, or raise SelectorError.
+
+    ``None`` means the full free allowlist. Anything outside it (including
+    ``"all"``) is refused rather than silently widened.
+    """
+    if sources is None:
+        return ",".join(FREE_SOURCES)
+    if isinstance(sources, str):
+        items = [s.strip().lower() for s in sources.split(",") if s.strip()]
+    else:
+        items = [str(s).strip().lower() for s in sources if str(s).strip()]
+    bad = [s for s in items if s not in FREE_SOURCES]
+    if bad or not items:
+        raise SelectorError(
+            f"theHarvester sources not allowed: {bad or sources!r}; "
+            f"use a subset of the free keyless list: {', '.join(FREE_SOURCES)}")
+    return ",".join(dict.fromkeys(items))
+
+
+def _validate_domain(selector: str) -> str:
+    s = validate_selector(selector)  # rejects shell metacharacters
+    if "." not in s:
+        raise SelectorError(f"not a valid domain: {selector!r}")
+    return s.lower()
+
+
+@log_outcome
+def run(selector: str, timeout: int = HARVEST_TIMEOUT, sources=None, **opts) -> AdapterResult:
+    """Harvest a domain with theHarvester (free keyless sources only)."""
+    try:
+        domain = _validate_domain(selector)
+        source_arg = _validate_sources(sources)
+    except SelectorError as exc:
+        return AdapterResult(status="error", tool=TOOL, reason=str(exc))
+
+    if not binary_available(HARVESTER_BIN):
+        return AdapterResult(
+            status="unavailable",
+            tool=TOOL,
+            reason="theHarvester binary not found; install it to enable "
+            "domain harvesting",
+        )
+
+    with tempfile.TemporaryDirectory(prefix="harrier_harvester_") as tmp:
+        out_base = os.path.join(tmp, "report")
+        args = [HARVESTER_BIN, "-d", domain, "-b", source_arg, "-f", out_base]
+        try:
+            proc = run_subprocess(args, timeout=timeout, env=_harvester_env(tmp))
+        except subprocess.TimeoutExpired:
+            return AdapterResult(status="timeout", tool=TOOL,
+                                 reason="theHarvester timed out")
+        except (FileNotFoundError, OSError):
+            return AdapterResult(status="unavailable", tool=TOOL,
+                                 reason="theHarvester not runnable")
+        findings = _parse_report(tmp, domain)
+    failure = exit_failure_reason("theHarvester", proc)
+    if failure and not findings:  # partial report on non-zero exit still counts
+        return AdapterResult(status="error", tool=TOOL, reason=failure)
+    return AdapterResult(findings, status="ok", tool=TOOL, reason=failure)
+
+
+def _finding(domain: str, kind: str, value: str) -> Finding:
+    return Finding(selector=domain, source_tool="theHarvester", value=value,
+                   exists=True, confidence="low", tier="free",
+                   raw={"type": kind, "value": value})
+
+
+def _parse_report(folder: str, domain: str) -> list[Finding]:
+    """Parse theHarvester's JSON report from `folder`."""
+    findings: list[Finding] = []
+    report_path = None
+    for name in os.listdir(folder):
+        if name.endswith(".json"):
+            report_path = os.path.join(folder, name)
+            break
+    if not report_path:
+        return findings
+    try:
+        with open(report_path, encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+    except (json.JSONDecodeError, OSError):
+        return findings
+
+    if not isinstance(data, dict):  # drifted/malformed report shape
+        return findings
+
+    def _strings(key: str) -> list[str]:
+        # Entries are strings by definition; a number/dict is junk.
+        items = data.get(key)
+        out: list[str] = []
+        for item in items if isinstance(items, list) else []:
+            value = item.strip() if isinstance(item, str) else ""
+            if value and value not in out:
+                out.append(value)
+        return out
+
+    for value in _strings("emails"):
+        findings.append(_finding(domain, "email", value))
+
+    # Without -r, 4.11.1's "hosts" mixes bare hostnames with "host:address"
+    # pairs a source reported (address = IPv4, IPv6 or a CNAME). A hostname
+    # has no colon, so split on the first one: one finding per host, with the
+    # reported addresses kept in raw["addresses"].
+    addresses: dict[str, list[str]] = {}
+    hosts = data.get("hosts")
+    for item in hosts if isinstance(hosts, list) else []:
+        text = item.strip() if isinstance(item, str) else ""
+        host, _, addr = text.partition(":")
+        host, addr = host.strip(), addr.strip()
+        if not host:
+            continue
+        seen = addresses.setdefault(host, [])
+        if addr and addr not in seen:
+            seen.append(addr)
+    for host, addrs in addresses.items():
+        f = _finding(domain, "host", host)
+        if addrs:
+            f.raw["addresses"] = addrs
+        findings.append(f)
+
+    # IPs, ASNs and "interesting" URLs the sources reported (O29). The URL
+    # goes in ``value`` only, not ``Finding.url``: verify fetches finding
+    # URLs, and these are the target's own pages.
+    for kind, key in (("ip", "ips"), ("asn", "asns"), ("url", "interesting_urls")):
+        for value in _strings(key):
+            findings.append(_finding(domain, kind, value))
+    return findings
+
+
+def register(app) -> None:
+    """Register the `domain_harvest` MCP tool."""
+
+    @app.tool(name="domain_harvest")
+    def domain_harvest(selector: str, timeout: int = HARVEST_TIMEOUT) -> dict:
+        """Harvest emails/hosts for a domain via theHarvester (free sources)."""
+        res = run(selector, timeout=timeout)
+        return {
+            "status": res.status,
+            "count": len(res),
+            "findings": [f.model_dump() for f in res],
+            "reason": res.reason,
+tests/test_adapters.py
+tests/test_harvester_real.py
+pyproject.toml
+
+codex
+The initial baseline command could not start because `uv` tried to write its cache under the read-only home directory. I’ll rerun with its cache pointed at `/tmp`, then proceed with the requested implementation.
+exec
+/usr/bin/zsh -lc 'UV_CACHE_DIR=/tmp/harrier-uv-cache uv run --frozen pytest -q --tb=short -p no:cacheprovider' in /home/caleb/Projects/Harrier-wt-1214
+codex
+The baseline is taking substantially longer than the stated ~40 seconds and has produced no output under quiet mode. I’m checking whether it is still progressing; if it remains blocked, I’ll record that and run focused tests for this spec.
+exec
+/usr/bin/zsh -lc "ps -eo pid,etime,stat,args | rg 'pytest|uv run'" in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 76ms:
+      1       00:00 Ss   codex-linux-sandbox --sandbox-policy-cwd /home/caleb/Projects/Harrier-wt-1214 --command-cwd /home/caleb/Projects/Harrier-wt-1214 --permission-profile {"type":"managed","file_system":{"type":"restricted","entries":[{"path":{"type":"special","value":{"kind":"root"}},"access":"read"},{"path":{"type":"path","path":"/home/caleb/Projects/Harrier-wt-1214"},"access":"write"},{"path":{"type":"special","value":{"kind":"slash_tmp"}},"access":"write"},{"path":{"type":"path","path":"/home/caleb/Projects/Harrier-wt-1214/.git"},"access":"read","missing_path_behavior":"skip"},{"path":{"type":"path","path":"/home/caleb/Projects/Harrier-wt-1214/.agents"},"access":"read","missing_path_behavior":"skip"},{"path":{"type":"path","path":"/home/caleb/Projects/Harrier-wt-1214/.codex"},"access":"read","missing_path_behavior":"skip"},{"path":{"type":"path","path":"/home/caleb/Projects/Harrier-wt-1214/.aws"},"access":"read","missing_path_behavior":"skip"}]},"network":"restricted"} --apply-seccomp-then-exec -- /usr/bin/zsh -c __CODEX_SNAPSHOT_OVERRIDE_SET_0="${CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS+x}" __CODEX_SNAPSHOT_OVERRIDE_0="${CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS-}" __CODEX_SNAPSHOT_OVERRIDE_SET_1="${CODEX_PERMISSION_PROFILE+x}" __CODEX_SNAPSHOT_OVERRIDE_1="${CODEX_PERMISSION_PROFILE-}" __CODEX_SNAPSHOT_OVERRIDE_SET_2="${CODEX_PLUGIN_METRICS_OUTPUT+x}" __CODEX_SNAPSHOT_OVERRIDE_2="${CODEX_PLUGIN_METRICS_OUTPUT-}" __CODEX_SNAPSHOT_OVERRIDE_SET_3="${CODEX_SESSION_ID+x}" __CODEX_SNAPSHOT_OVERRIDE_3="${CODEX_SESSION_ID-}" __CODEX_SNAPSHOT_OVERRIDE_SET_4="${CODEX_THREAD_ID+x}" __CODEX_SNAPSHOT_OVERRIDE_4="${CODEX_THREAD_ID-}" __CODEX_SNAPSHOT_OVERRIDE_SET_5="${CODEX_TOOL_CALL_ID+x}" __CODEX_SNAPSHOT_OVERRIDE_5="${CODEX_TOOL_CALL_ID-}" __CODEX_SNAPSHOT_OVERRIDE_SET_6="${CODEX_VERSION+x}" __CODEX_SNAPSHOT_OVERRIDE_6="${CODEX_VERSION-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_0="${ALL_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_0="${ALL_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_1="${BUNDLE_HTTPS_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_1="${BUNDLE_HTTPS_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_2="${BUNDLE_HTTP_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_2="${BUNDLE_HTTP_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_3="${BUNDLE_NO_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_3="${BUNDLE_NO_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_4="${BUNDLE_SSL_CA_CERT+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_4="${BUNDLE_SSL_CA_CERT-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_5="${CARGO_HTTP_CAINFO+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_5="${CARGO_HTTP_CAINFO-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_6="${CODEX_CA_CERTIFICATE+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_6="${CODEX_CA_CERTIFICATE-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_7="${CODEX_NETWORK_ALLOW_LOCAL_BINDING+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_7="${CODEX_NETWORK_ALLOW_LOCAL_BINDING-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_8="${CODEX_NETWORK_PROXY_ACTIVE+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_8="${CODEX_NETWORK_PROXY_ACTIVE-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_9="${CODEX_NETWORK_PROXY_ATTRIBUTION+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_9="${CODEX_NETWORK_PROXY_ATTRIBUTION-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_10="${CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_10="${CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_11="${CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_11="${CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_12="${CURL_CA_BUNDLE+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_12="${CURL_CA_BUNDLE-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_13="${DOCKER_HTTPS_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_13="${DOCKER_HTTPS_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_14="${DOCKER_HTTP_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_14="${DOCKER_HTTP_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_15="${ELECTRON_GET_USE_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_15="${ELECTRON_GET_USE_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_16="${FTP_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_16="${FTP_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_17="${GIT_SSL_CAINFO+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_17="${GIT_SSL_CAINFO-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_18="${HTTPS_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_18="${HTTPS_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_19="${HTTP_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_19="${HTTP_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_20="${NODE_EXTRA_CA_CERTS+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_20="${NODE_EXTRA_CA_CERTS-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_21="${NODE_USE_ENV_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_21="${NODE_USE_ENV_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_22="${NO_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_22="${NO_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_23="${NPM_CONFIG_CAFILE+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_23="${NPM_CONFIG_CAFILE-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_24="${NPM_CONFIG_HTTPS_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_24="${NPM_CONFIG_HTTPS_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_25="${NPM_CONFIG_HTTP_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_25="${NPM_CONFIG_HTTP_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_26="${NPM_CONFIG_NOPROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_26="${NPM_CONFIG_NOPROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_27="${NPM_CONFIG_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_27="${NPM_CONFIG_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_28="${PIP_CERT+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_28="${PIP_CERT-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_29="${PIP_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_29="${PIP_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_30="${REQUESTS_CA_BUNDLE+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_30="${REQUESTS_CA_BUNDLE-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_31="${SSL_CERT_FILE+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_31="${SSL_CERT_FILE-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_32="${WSS_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_32="${WSS_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_33="${WS_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_33="${WS_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_34="${YARN_HTTPS_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_34="${YARN_HTTPS_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_35="${YARN_HTTP_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_35="${YARN_HTTP_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_36="${YARN_NO_PROXY+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_36="${YARN_NO_PROXY-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_37="${all_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_37="${all_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_38="${ftp_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_38="${ftp_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_39="${http_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_39="${http_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_40="${https_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_40="${https_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_41="${no_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_41="${no_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_42="${npm_config_cafile+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_42="${npm_config_cafile-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_43="${npm_config_http_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_43="${npm_config_http_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_44="${npm_config_https_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_44="${npm_config_https_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_45="${npm_config_noproxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_45="${npm_config_noproxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_46="${npm_config_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_46="${npm_config_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_47="${ws_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_47="${ws_proxy-}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_48="${wss_proxy+x}" __CODEX_SNAPSHOT_PROXY_OVERRIDE_48="${wss_proxy-}" __CODEX_SNAPSHOT_PROXY_ENV_SET="${CODEX_NETWORK_PROXY_ACTIVE+x}"  if . '/home/caleb/.codex/shell_snapshots/01a275a2-5efe-7760-b604-3976f440227d.1797269905168154968.sh' >/dev/null 2>&1; then :; fi  if [ -n "${__CODEX_SNAPSHOT_OVERRIDE_SET_0}" ]; then   if [ -z "${CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS+x}" ] || [ "${CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS-}" != "${__CODEX_SNAPSHOT_OVERRIDE_0}" ]; then export CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS="${__CODEX_SNAPSHOT_OVERRIDE_0}"; else export CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS; fi else builtin unset CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS 2>/dev/null || command unset CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS; fi builtin unset __CODEX_SNAPSHOT_OVERRIDE_SET_0 __CODEX_SNAPSHOT_OVERRIDE_0 2>/dev/null || command unset __CODEX_SNAPSHOT_OVERRIDE_SET_0 __CODEX_SNAPSHOT_OVERRIDE_0 if [ -n "${__CODEX_SNAPSHOT_OVERRIDE_SET_1}" ]; then   if [ -z "${CODEX_PERMISSION_PROFILE+x}" ] || [ "${CODEX_PERMISSION_PROFILE-}" != "${__CODEX_SNAPSHOT_OVERRIDE_1}" ]; then export CODEX_PERMISSION_PROFILE="${__CODEX_SNAPSHOT_OVERRIDE_1}"; else export CODEX_PERMISSION_PROFILE; fi else builtin unset CODEX_PERMISSION_PROFILE 2>/dev/null || command unset CODEX_PERMISSION_PROFILE; fi builtin unset __CODEX_SNAPSHOT_OVERRIDE_SET_1 __CODEX_SNAPSHOT_OVERRIDE_1 2>/dev/null || command unset __CODEX_SNAPSHOT_OVERRIDE_SET_1 __CODEX_SNAPSHOT_OVERRIDE_1 if [ -n "${__CODEX_SNAPSHOT_OVERRIDE_SET_2}" ]; then   if [ -z "${CODEX_PLUGIN_METRICS_OUTPUT+x}" ] || [ "${CODEX_PLUGIN_METRICS_OUTPUT-}" != "${__CODEX_SNAPSHOT_OVERRIDE_2}" ]; then export CODEX_PLUGIN_METRICS_OUTPUT="${__CODEX_SNAPSHOT_OVERRIDE_2}"; else export CODEX_PLUGIN_METRICS_OUTPUT; fi else builtin unset CODEX_PLUGIN_METRICS_OUTPUT 2>/dev/null || command unset CODEX_PLUGIN_METRICS_OUTPUT; fi builtin unset __CODEX_SNAPSHOT_OVERRIDE_SET_2 __CODEX_SNAPSHOT_OVERRIDE_2 2>/dev/null || command unset __CODEX_SNAPSHOT_OVERRIDE_SET_2 __CODEX_SNAPSHOT_OVERRIDE_2 if [ -n "${__CODEX_SNAPSHOT_OVERRIDE_SET_3}" ]; then   if [ -z "${CODEX_SESSION_ID+x}" ] || [ "${CODEX_SESSION_ID-}" != "${__CODEX_SNAPSHOT_OVERRIDE_3}" ]; then export CODEX_SESSION_ID="${__CODEX_SNAPSHOT_OVERRIDE_3}"; else export CODEX_SESSION_ID; fi else builtin unset CODEX_SESSION_ID 2>/dev/null || command unset CODEX_SESSION_ID; fi builtin unset __CODEX_SNAPSHOT_OVERRIDE_SET_3 __CODEX_SNAPSHOT_OVERRIDE_3 2>/dev/null || command unset __CODEX_SNAPSHOT_OVERRIDE_SET_3 __CODEX_SNAPSHOT_OVERRIDE_3 if [ -n "${__CODEX_SNAPSHOT_OVERRIDE_SET_4}" ]; then   if [ -z "${CODEX_THREAD_ID+x}" ] || [ "${CODEX_THREAD_ID-}" != "${__CODEX_SNAPSHOT_OVERRIDE_4}" ]; then export CODEX_THREAD_ID="${__CODEX_SNAPSHOT_OVERRIDE_4}"; else export CODEX_THREAD_ID; fi else builtin unset CODEX_THREAD_ID 2>/dev/null || command unset CODEX_THREAD_ID; fi builtin unset __CODEX_SNAPSHOT_OVERRIDE_SET_4 __CODEX_SNAPSHOT_OVERRIDE_4 2>/dev/null || command unset __CODEX_SNAPSHOT_OVERRIDE_SET_4 __CODEX_SNAPSHOT_OVERRIDE_4 if [ -n "${__CODEX_SNAPSHOT_OVERRIDE_SET_5}" ]; then   if [ -z "${CODEX_TOOL_CALL_ID+x}" ] || [ "${CODEX_TOOL_CALL_ID-}" != "${__CODEX_SNAPSHOT_OVERRIDE_5}" ]; then export CODEX_TOOL_CALL_ID="${__CODEX_SNAPSHOT_OVERRIDE_5}"; else export CODEX_TOOL_CALL_ID; fi else builtin unset CODEX_TOOL_CALL_ID 2>/dev/null || command unset CODEX_TOOL_CALL_ID; fi builtin unset __CODEX_SNAPSHOT_OVERRIDE_SET_5 __CODEX_SNAPSHOT_OVERRIDE_5 2>/dev/null || command unset __CODEX_SNAPSHOT_OVERRIDE_SET_5 __CODEX_SNAPSHOT_OVERRIDE_5 if [ -n "${__CODEX_SNAPSHOT_OVERRIDE_SET_6}" ]; then   if [ -z "${CODEX_VERSION+x}" ] || [ "${CODEX_VERSION-}" != "${__CODEX_SNAPSHOT_OVERRIDE_6}" ]; then export CODEX_VERSION="${__CODEX_SNAPSHOT_OVERRIDE_6}"; else export CODEX_VERSION; fi else builtin unset CODEX_VERSION 2>/dev/null || command unset CODEX_VERSION; fi builtin unset __CODEX_SNAPSHOT_OVERRIDE_SET_6 __CODEX_SNAPSHOT_OVERRIDE_6 2>/dev/null || command unset __CODEX_SNAPSHOT_OVERRIDE_SET_6 __CODEX_SNAPSHOT_OVERRIDE_6 if [ -n "$__CODEX_SNAPSHOT_PROXY_ENV_SET" ] || [ -n "${CODEX_NETWORK_PROXY_ACTIVE+x}" ]; then if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_0}" ]; then   if [ -z "${ALL_PROXY+x}" ] || [ "${ALL_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_0}" ]; then export ALL_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_0}"; else export ALL_PROXY; fi else builtin unset ALL_PROXY 2>/dev/null || command unset ALL_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_0 __CODEX_SNAPSHOT_PROXY_OVERRIDE_0 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_0 __CODEX_SNAPSHOT_PROXY_OVERRIDE_0 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_1}" ]; then   if [ -z "${BUNDLE_HTTPS_PROXY+x}" ] || [ "${BUNDLE_HTTPS_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_1}" ]; then export BUNDLE_HTTPS_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_1}"; else export BUNDLE_HTTPS_PROXY; fi else builtin unset BUNDLE_HTTPS_PROXY 2>/dev/null || command unset BUNDLE_HTTPS_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_1 __CODEX_SNAPSHOT_PROXY_OVERRIDE_1 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_1 __CODEX_SNAPSHOT_PROXY_OVERRIDE_1 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_2}" ]; then   if [ -z "${BUNDLE_HTTP_PROXY+x}" ] || [ "${BUNDLE_HTTP_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_2}" ]; then export BUNDLE_HTTP_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_2}"; else export BUNDLE_HTTP_PROXY; fi else builtin unset BUNDLE_HTTP_PROXY 2>/dev/null || command unset BUNDLE_HTTP_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_2 __CODEX_SNAPSHOT_PROXY_OVERRIDE_2 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_2 __CODEX_SNAPSHOT_PROXY_OVERRIDE_2 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_3}" ]; then   if [ -z "${BUNDLE_NO_PROXY+x}" ] || [ "${BUNDLE_NO_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_3}" ]; then export BUNDLE_NO_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_3}"; else export BUNDLE_NO_PROXY; fi else builtin unset BUNDLE_NO_PROXY 2>/dev/null || command unset BUNDLE_NO_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_3 __CODEX_SNAPSHOT_PROXY_OVERRIDE_3 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_3 __CODEX_SNAPSHOT_PROXY_OVERRIDE_3 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_4}" ]; then   if [ -z "${BUNDLE_SSL_CA_CERT+x}" ] || [ "${BUNDLE_SSL_CA_CERT-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_4}" ]; then export BUNDLE_SSL_CA_CERT="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_4}"; else export BUNDLE_SSL_CA_CERT; fi else builtin unset BUNDLE_SSL_CA_CERT 2>/dev/null || command unset BUNDLE_SSL_CA_CERT; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_4 __CODEX_SNAPSHOT_PROXY_OVERRIDE_4 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_4 __CODEX_SNAPSHOT_PROXY_OVERRIDE_4 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_5}" ]; then   if [ -z "${CARGO_HTTP_CAINFO+x}" ] || [ "${CARGO_HTTP_CAINFO-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_5}" ]; then export CARGO_HTTP_CAINFO="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_5}"; else export CARGO_HTTP_CAINFO; fi else builtin unset CARGO_HTTP_CAINFO 2>/dev/null || command unset CARGO_HTTP_CAINFO; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_5 __CODEX_SNAPSHOT_PROXY_OVERRIDE_5 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_5 __CODEX_SNAPSHOT_PROXY_OVERRIDE_5 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_6}" ]; then   if [ -z "${CODEX_CA_CERTIFICATE+x}" ] || [ "${CODEX_CA_CERTIFICATE-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_6}" ]; then export CODEX_CA_CERTIFICATE="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_6}"; else export CODEX_CA_CERTIFICATE; fi else builtin unset CODEX_CA_CERTIFICATE 2>/dev/null || command unset CODEX_CA_CERTIFICATE; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_6 __CODEX_SNAPSHOT_PROXY_OVERRIDE_6 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_6 __CODEX_SNAPSHOT_PROXY_OVERRIDE_6 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_7}" ]; then   if [ -z "${CODEX_NETWORK_ALLOW_LOCAL_BINDING+x}" ] || [ "${CODEX_NETWORK_ALLOW_LOCAL_BINDING-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_7}" ]; then export CODEX_NETWORK_ALLOW_LOCAL_BINDING="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_7}"; else export CODEX_NETWORK_ALLOW_LOCAL_BINDING; fi else builtin unset CODEX_NETWORK_ALLOW_LOCAL_BINDING 2>/dev/null || command unset CODEX_NETWORK_ALLOW_LOCAL_BINDING; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_7 __CODEX_SNAPSHOT_PROXY_OVERRIDE_7 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_7 __CODEX_SNAPSHOT_PROXY_OVERRIDE_7 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_8}" ]; then   if [ -z "${CODEX_NETWORK_PROXY_ACTIVE+x}" ] || [ "${CODEX_NETWORK_PROXY_ACTIVE-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_8}" ]; then export CODEX_NETWORK_PROXY_ACTIVE="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_8}"; else export CODEX_NETWORK_PROXY_ACTIVE; fi else builtin unset CODEX_NETWORK_PROXY_ACTIVE 2>/dev/null || command unset CODEX_NETWORK_PROXY_ACTIVE; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_8 __CODEX_SNAPSHOT_PROXY_OVERRIDE_8 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_8 __CODEX_SNAPSHOT_PROXY_OVERRIDE_8 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_9}" ]; then   if [ -z "${CODEX_NETWORK_PROXY_ATTRIBUTION+x}" ] || [ "${CODEX_NETWORK_PROXY_ATTRIBUTION-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_9}" ]; then export CODEX_NETWORK_PROXY_ATTRIBUTION="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_9}"; else export CODEX_NETWORK_PROXY_ATTRIBUTION; fi else builtin unset CODEX_NETWORK_PROXY_ATTRIBUTION 2>/dev/null || command unset CODEX_NETWORK_PROXY_ATTRIBUTION; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_9 __CODEX_SNAPSHOT_PROXY_OVERRIDE_9 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_9 __CODEX_SNAPSHOT_PROXY_OVERRIDE_9 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_10}" ]; then   if [ -z "${CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS+x}" ] || [ "${CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_10}" ]; then export CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_10}"; else export CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS; fi else builtin unset CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS 2>/dev/null || command unset CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_10 __CODEX_SNAPSHOT_PROXY_OVERRIDE_10 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_10 __CODEX_SNAPSHOT_PROXY_OVERRIDE_10 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_11}" ]; then   if [ -z "${CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE+x}" ] || [ "${CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_11}" ]; then export CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_11}"; else export CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE; fi else builtin unset CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE 2>/dev/null || command unset CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_11 __CODEX_SNAPSHOT_PROXY_OVERRIDE_11 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_11 __CODEX_SNAPSHOT_PROXY_OVERRIDE_11 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_12}" ]; then   if [ -z "${CURL_CA_BUNDLE+x}" ] || [ "${CURL_CA_BUNDLE-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_12}" ]; then export CURL_CA_BUNDLE="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_12}"; else export CURL_CA_BUNDLE; fi else builtin unset CURL_CA_BUNDLE 2>/dev/null || command unset CURL_CA_BUNDLE; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_12 __CODEX_SNAPSHOT_PROXY_OVERRIDE_12 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_12 __CODEX_SNAPSHOT_PROXY_OVERRIDE_12 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_13}" ]; then   if [ -z "${DOCKER_HTTPS_PROXY+x}" ] || [ "${DOCKER_HTTPS_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_13}" ]; then export DOCKER_HTTPS_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_13}"; else export DOCKER_HTTPS_PROXY; fi else builtin unset DOCKER_HTTPS_PROXY 2>/dev/null || command unset DOCKER_HTTPS_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_13 __CODEX_SNAPSHOT_PROXY_OVERRIDE_13 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_13 __CODEX_SNAPSHOT_PROXY_OVERRIDE_13 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_14}" ]; then   if [ -z "${DOCKER_HTTP_PROXY+x}" ] || [ "${DOCKER_HTTP_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_14}" ]; then export DOCKER_HTTP_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_14}"; else export DOCKER_HTTP_PROXY; fi else builtin unset DOCKER_HTTP_PROXY 2>/dev/null || command unset DOCKER_HTTP_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_14 __CODEX_SNAPSHOT_PROXY_OVERRIDE_14 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_14 __CODEX_SNAPSHOT_PROXY_OVERRIDE_14 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_15}" ]; then   if [ -z "${ELECTRON_GET_USE_PROXY+x}" ] || [ "${ELECTRON_GET_USE_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_15}" ]; then export ELECTRON_GET_USE_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_15}"; else export ELECTRON_GET_USE_PROXY; fi else builtin unset ELECTRON_GET_USE_PROXY 2>/dev/null || command unset ELECTRON_GET_USE_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_15 __CODEX_SNAPSHOT_PROXY_OVERRIDE_15 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_15 __CODEX_SNAPSHOT_PROXY_OVERRIDE_15 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_16}" ]; then   if [ -z "${FTP_PROXY+x}" ] || [ "${FTP_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_16}" ]; then export FTP_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_16}"; else export FTP_PROXY; fi else builtin unset FTP_PROXY 2>/dev/null || command unset FTP_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_16 __CODEX_SNAPSHOT_PROXY_OVERRIDE_16 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_16 __CODEX_SNAPSHOT_PROXY_OVERRIDE_16 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_17}" ]; then   if [ -z "${GIT_SSL_CAINFO+x}" ] || [ "${GIT_SSL_CAINFO-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_17}" ]; then export GIT_SSL_CAINFO="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_17}"; else export GIT_SSL_CAINFO; fi else builtin unset GIT_SSL_CAINFO 2>/dev/null || command unset GIT_SSL_CAINFO; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_17 __CODEX_SNAPSHOT_PROXY_OVERRIDE_17 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_17 __CODEX_SNAPSHOT_PROXY_OVERRIDE_17 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_18}" ]; then   if [ -z "${HTTPS_PROXY+x}" ] || [ "${HTTPS_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_18}" ]; then export HTTPS_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_18}"; else export HTTPS_PROXY; fi else builtin unset HTTPS_PROXY 2>/dev/null || command unset HTTPS_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_18 __CODEX_SNAPSHOT_PROXY_OVERRIDE_18 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_18 __CODEX_SNAPSHOT_PROXY_OVERRIDE_18 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_19}" ]; then   if [ -z "${HTTP_PROXY+x}" ] || [ "${HTTP_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_19}" ]; then export HTTP_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_19}"; else export HTTP_PROXY; fi else builtin unset HTTP_PROXY 2>/dev/null || command unset HTTP_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_19 __CODEX_SNAPSHOT_PROXY_OVERRIDE_19 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_19 __CODEX_SNAPSHOT_PROXY_OVERRIDE_19 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_20}" ]; then   if [ -z "${NODE_EXTRA_CA_CERTS+x}" ] || [ "${NODE_EXTRA_CA_CERTS-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_20}" ]; then export NODE_EXTRA_CA_CERTS="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_20}"; else export NODE_EXTRA_CA_CERTS; fi else builtin unset NODE_EXTRA_CA_CERTS 2>/dev/null || command unset NODE_EXTRA_CA_CERTS; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_20 __CODEX_SNAPSHOT_PROXY_OVERRIDE_20 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_20 __CODEX_SNAPSHOT_PROXY_OVERRIDE_20 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_21}" ]; then   if [ -z "${NODE_USE_ENV_PROXY+x}" ] || [ "${NODE_USE_ENV_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_21}" ]; then export NODE_USE_ENV_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_21}"; else export NODE_USE_ENV_PROXY; fi else builtin unset NODE_USE_ENV_PROXY 2>/dev/null || command unset NODE_USE_ENV_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_21 __CODEX_SNAPSHOT_PROXY_OVERRIDE_21 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_21 __CODEX_SNAPSHOT_PROXY_OVERRIDE_21 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_22}" ]; then   if [ -z "${NO_PROXY+x}" ] || [ "${NO_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_22}" ]; then export NO_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_22}"; else export NO_PROXY; fi else builtin unset NO_PROXY 2>/dev/null || command unset NO_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_22 __CODEX_SNAPSHOT_PROXY_OVERRIDE_22 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_22 __CODEX_SNAPSHOT_PROXY_OVERRIDE_22 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_23}" ]; then   if [ -z "${NPM_CONFIG_CAFILE+x}" ] || [ "${NPM_CONFIG_CAFILE-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_23}" ]; then export NPM_CONFIG_CAFILE="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_23}"; else export NPM_CONFIG_CAFILE; fi else builtin unset NPM_CONFIG_CAFILE 2>/dev/null || command unset NPM_CONFIG_CAFILE; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_23 __CODEX_SNAPSHOT_PROXY_OVERRIDE_23 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_23 __CODEX_SNAPSHOT_PROXY_OVERRIDE_23 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_24}" ]; then   if [ -z "${NPM_CONFIG_HTTPS_PROXY+x}" ] || [ "${NPM_CONFIG_HTTPS_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_24}" ]; then export NPM_CONFIG_HTTPS_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_24}"; else export NPM_CONFIG_HTTPS_PROXY; fi else builtin unset NPM_CONFIG_HTTPS_PROXY 2>/dev/null || command unset NPM_CONFIG_HTTPS_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_24 __CODEX_SNAPSHOT_PROXY_OVERRIDE_24 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_24 __CODEX_SNAPSHOT_PROXY_OVERRIDE_24 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_25}" ]; then   if [ -z "${NPM_CONFIG_HTTP_PROXY+x}" ] || [ "${NPM_CONFIG_HTTP_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_25}" ]; then export NPM_CONFIG_HTTP_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_25}"; else export NPM_CONFIG_HTTP_PROXY; fi else builtin unset NPM_CONFIG_HTTP_PROXY 2>/dev/null || command unset NPM_CONFIG_HTTP_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_25 __CODEX_SNAPSHOT_PROXY_OVERRIDE_25 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_25 __CODEX_SNAPSHOT_PROXY_OVERRIDE_25 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_26}" ]; then   if [ -z "${NPM_CONFIG_NOPROXY+x}" ] || [ "${NPM_CONFIG_NOPROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_26}" ]; then export NPM_CONFIG_NOPROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_26}"; else export NPM_CONFIG_NOPROXY; fi else builtin unset NPM_CONFIG_NOPROXY 2>/dev/null || command unset NPM_CONFIG_NOPROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_26 __CODEX_SNAPSHOT_PROXY_OVERRIDE_26 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_26 __CODEX_SNAPSHOT_PROXY_OVERRIDE_26 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_27}" ]; then   if [ -z "${NPM_CONFIG_PROXY+x}" ] || [ "${NPM_CONFIG_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_27}" ]; then export NPM_CONFIG_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_27}"; else export NPM_CONFIG_PROXY; fi else builtin unset NPM_CONFIG_PROXY 2>/dev/null || command unset NPM_CONFIG_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_27 __CODEX_SNAPSHOT_PROXY_OVERRIDE_27 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_27 __CODEX_SNAPSHOT_PROXY_OVERRIDE_27 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_28}" ]; then   if [ -z "${PIP_CERT+x}" ] || [ "${PIP_CERT-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_28}" ]; then export PIP_CERT="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_28}"; else export PIP_CERT; fi else builtin unset PIP_CERT 2>/dev/null || command unset PIP_CERT; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_28 __CODEX_SNAPSHOT_PROXY_OVERRIDE_28 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_28 __CODEX_SNAPSHOT_PROXY_OVERRIDE_28 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_29}" ]; then   if [ -z "${PIP_PROXY+x}" ] || [ "${PIP_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_29}" ]; then export PIP_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_29}"; else export PIP_PROXY; fi else builtin unset PIP_PROXY 2>/dev/null || command unset PIP_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_29 __CODEX_SNAPSHOT_PROXY_OVERRIDE_29 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_29 __CODEX_SNAPSHOT_PROXY_OVERRIDE_29 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_30}" ]; then   if [ -z "${REQUESTS_CA_BUNDLE+x}" ] || [ "${REQUESTS_CA_BUNDLE-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_30}" ]; then export REQUESTS_CA_BUNDLE="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_30}"; else export REQUESTS_CA_BUNDLE; fi else builtin unset REQUESTS_CA_BUNDLE 2>/dev/null || command unset REQUESTS_CA_BUNDLE; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_30 __CODEX_SNAPSHOT_PROXY_OVERRIDE_30 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_30 __CODEX_SNAPSHOT_PROXY_OVERRIDE_30 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_31}" ]; then   if [ -z "${SSL_CERT_FILE+x}" ] || [ "${SSL_CERT_FILE-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_31}" ]; then export SSL_CERT_FILE="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_31}"; else export SSL_CERT_FILE; fi else builtin unset SSL_CERT_FILE 2>/dev/null || command unset SSL_CERT_FILE; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_31 __CODEX_SNAPSHOT_PROXY_OVERRIDE_31 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_31 __CODEX_SNAPSHOT_PROXY_OVERRIDE_31 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_32}" ]; then   if [ -z "${WSS_PROXY+x}" ] || [ "${WSS_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_32}" ]; then export WSS_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_32}"; else export WSS_PROXY; fi else builtin unset WSS_PROXY 2>/dev/null || command unset WSS_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_32 __CODEX_SNAPSHOT_PROXY_OVERRIDE_32 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_32 __CODEX_SNAPSHOT_PROXY_OVERRIDE_32 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_33}" ]; then   if [ -z "${WS_PROXY+x}" ] || [ "${WS_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_33}" ]; then export WS_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_33}"; else export WS_PROXY; fi else builtin unset WS_PROXY 2>/dev/null || command unset WS_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_33 __CODEX_SNAPSHOT_PROXY_OVERRIDE_33 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_33 __CODEX_SNAPSHOT_PROXY_OVERRIDE_33 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_34}" ]; then   if [ -z "${YARN_HTTPS_PROXY+x}" ] || [ "${YARN_HTTPS_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_34}" ]; then export YARN_HTTPS_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_34}"; else export YARN_HTTPS_PROXY; fi else builtin unset YARN_HTTPS_PROXY 2>/dev/null || command unset YARN_HTTPS_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_34 __CODEX_SNAPSHOT_PROXY_OVERRIDE_34 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_34 __CODEX_SNAPSHOT_PROXY_OVERRIDE_34 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_35}" ]; then   if [ -z "${YARN_HTTP_PROXY+x}" ] || [ "${YARN_HTTP_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_35}" ]; then export YARN_HTTP_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_35}"; else export YARN_HTTP_PROXY; fi else builtin unset YARN_HTTP_PROXY 2>/dev/null || command unset YARN_HTTP_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_35 __CODEX_SNAPSHOT_PROXY_OVERRIDE_35 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_35 __CODEX_SNAPSHOT_PROXY_OVERRIDE_35 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_36}" ]; then   if [ -z "${YARN_NO_PROXY+x}" ] || [ "${YARN_NO_PROXY-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_36}" ]; then export YARN_NO_PROXY="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_36}"; else export YARN_NO_PROXY; fi else builtin unset YARN_NO_PROXY 2>/dev/null || command unset YARN_NO_PROXY; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_36 __CODEX_SNAPSHOT_PROXY_OVERRIDE_36 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_36 __CODEX_SNAPSHOT_PROXY_OVERRIDE_36 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_37}" ]; then   if [ -z "${all_proxy+x}" ] || [ "${all_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_37}" ]; then export all_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_37}"; else export all_proxy; fi else builtin unset all_proxy 2>/dev/null || command unset all_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_37 __CODEX_SNAPSHOT_PROXY_OVERRIDE_37 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_37 __CODEX_SNAPSHOT_PROXY_OVERRIDE_37 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_38}" ]; then   if [ -z "${ftp_proxy+x}" ] || [ "${ftp_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_38}" ]; then export ftp_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_38}"; else export ftp_proxy; fi else builtin unset ftp_proxy 2>/dev/null || command unset ftp_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_38 __CODEX_SNAPSHOT_PROXY_OVERRIDE_38 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_38 __CODEX_SNAPSHOT_PROXY_OVERRIDE_38 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_39}" ]; then   if [ -z "${http_proxy+x}" ] || [ "${http_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_39}" ]; then export http_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_39}"; else export http_proxy; fi else builtin unset http_proxy 2>/dev/null || command unset http_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_39 __CODEX_SNAPSHOT_PROXY_OVERRIDE_39 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_39 __CODEX_SNAPSHOT_PROXY_OVERRIDE_39 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_40}" ]; then   if [ -z "${https_proxy+x}" ] || [ "${https_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_40}" ]; then export https_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_40}"; else export https_proxy; fi else builtin unset https_proxy 2>/dev/null || command unset https_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_40 __CODEX_SNAPSHOT_PROXY_OVERRIDE_40 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_40 __CODEX_SNAPSHOT_PROXY_OVERRIDE_40 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_41}" ]; then   if [ -z "${no_proxy+x}" ] || [ "${no_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_41}" ]; then export no_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_41}"; else export no_proxy; fi else builtin unset no_proxy 2>/dev/null || command unset no_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_41 __CODEX_SNAPSHOT_PROXY_OVERRIDE_41 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_41 __CODEX_SNAPSHOT_PROXY_OVERRIDE_41 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_42}" ]; then   if [ -z "${npm_config_cafile+x}" ] || [ "${npm_config_cafile-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_42}" ]; then export npm_config_cafile="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_42}"; else export npm_config_cafile; fi else builtin unset npm_config_cafile 2>/dev/null || command unset npm_config_cafile; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_42 __CODEX_SNAPSHOT_PROXY_OVERRIDE_42 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_42 __CODEX_SNAPSHOT_PROXY_OVERRIDE_42 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_43}" ]; then   if [ -z "${npm_config_http_proxy+x}" ] || [ "${npm_config_http_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_43}" ]; then export npm_config_http_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_43}"; else export npm_config_http_proxy; fi else builtin unset npm_config_http_proxy 2>/dev/null || command unset npm_config_http_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_43 __CODEX_SNAPSHOT_PROXY_OVERRIDE_43 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_43 __CODEX_SNAPSHOT_PROXY_OVERRIDE_43 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_44}" ]; then   if [ -z "${npm_config_https_proxy+x}" ] || [ "${npm_config_https_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_44}" ]; then export npm_config_https_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_44}"; else export npm_config_https_proxy; fi else builtin unset npm_config_https_proxy 2>/dev/null || command unset npm_config_https_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_44 __CODEX_SNAPSHOT_PROXY_OVERRIDE_44 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_44 __CODEX_SNAPSHOT_PROXY_OVERRIDE_44 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_45}" ]; then   if [ -z "${npm_config_noproxy+x}" ] || [ "${npm_config_noproxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_45}" ]; then export npm_config_noproxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_45}"; else export npm_config_noproxy; fi else builtin unset npm_config_noproxy 2>/dev/null || command unset npm_config_noproxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_45 __CODEX_SNAPSHOT_PROXY_OVERRIDE_45 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_45 __CODEX_SNAPSHOT_PROXY_OVERRIDE_45 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_46}" ]; then   if [ -z "${npm_config_proxy+x}" ] || [ "${npm_config_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_46}" ]; then export npm_config_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_46}"; else export npm_config_proxy; fi else builtin unset npm_config_proxy 2>/dev/null || command unset npm_config_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_46 __CODEX_SNAPSHOT_PROXY_OVERRIDE_46 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_46 __CODEX_SNAPSHOT_PROXY_OVERRIDE_46 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_47}" ]; then   if [ -z "${ws_proxy+x}" ] || [ "${ws_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_47}" ]; then export ws_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_47}"; else export ws_proxy; fi else builtin unset ws_proxy 2>/dev/null || command unset ws_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_47 __CODEX_SNAPSHOT_PROXY_OVERRIDE_47 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_47 __CODEX_SNAPSHOT_PROXY_OVERRIDE_47 if [ -n "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_48}" ]; then   if [ -z "${wss_proxy+x}" ] || [ "${wss_proxy-}" != "${__CODEX_SNAPSHOT_PROXY_OVERRIDE_48}" ]; then export wss_proxy="${__CODEX_SNAPSHOT_PROXY_OVERRIDE_48}"; else export wss_proxy; fi else builtin unset wss_proxy 2>/dev/null || command unset wss_proxy; fi builtin unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_48 __CODEX_SNAPSHOT_PROXY_OVERRIDE_48 2>/dev/null || command unset __CODEX_SNAPSHOT_PROXY_OVERRIDE_SET_48 __CODEX_SNAPSHOT_PROXY_OVERRIDE_48 fi if [ -n "${PATH:-}" ]; then export PATH='/home/caleb/.codex/packages/standalone/releases/0.177.4-x86_64-unknown-linux-musl/codex-path':"$PATH"; else export PATH='/home/caleb/.codex/packages/standalone/releases/0.177.4-x86_64-unknown-linux-musl/codex-path'; fi  exec '/usr/bin/zsh' -c 'ps -eo pid,etime,stat,args | rg '"'"'pytest|uv run'"'"''
+      2       00:00 S    /usr/bin/zsh -c ps -eo pid,etime,stat,args | rg 'pytest|uv run'
+      4       00:00 S    rg pytest|uv run
+
+ exited 130 in 220336ms:
+apply patch
+patch: completed
+/home/caleb/Projects/Harrier-wt-1214/src/harrier/adapters/domain.py
+diff --git a/src/harrier/adapters/domain.py b/src/harrier/adapters/domain.py
+index b0555fbf438f40d4a7ea2934627f1afbcdd7a97a..0227143aa29a89d2acb48296c0e47f139bf372cc
+--- a/src/harrier/adapters/domain.py
++++ b/src/harrier/adapters/domain.py
+@@ -118,9 +118,26 @@
+ 
+ def _validate_domain(selector: str) -> str:
+     s = validate_selector(selector)  # rejects shell metacharacters
+-    if "." not in s:
++    domain = s.lower()
++    if domain.endswith("."):
++        domain = domain[:-1]
++    labels = domain.split(".")
++    valid = (
++        len(domain) <= 253
++        and len(labels) >= 2
++        and all(
++            1 <= len(label) <= 63
++            and label[0] != "-"
++            and label[-1] != "-"
++            and all(char.isascii() and (char.isalpha() or char.isdigit() or char == "-")
++                    for char in label)
++            for label in labels
++        )
++        and not labels[-1].isdigit()
++    )
++    if not valid:
+         raise SelectorError(f"not a valid domain: {selector!r}")
+-    return s.lower()
++    return domain
+ 
+ 
+ @log_outcome
+
+exec
+/usr/bin/zsh -lc "ls tests/test_hardening_1214_domain.py project/specs/reports 2>/dev/null; sed -n '1,100p' tests/test_harvester_real.py;" in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 0ms:
+project/specs/reports:
+"""O27: the domain adapter against a real theHarvester 4.11.1 report.
+
+Captured 2026-11-21: theHarvester 4.11.1 (GitHub tag tarball, installed in a
+scratch venv) run exactly as the adapter runs it (``-d kernel.org -b <the 11
+FREE_SOURCES> -f report``, 11 sources then, commoncrawl since dropped). Exit 0
+in 83 s; every source was searched with no error. Lists are cut down; entries are as the tool wrote them.
+
+Without ``-r``, theHarvester's ``hosts`` mixes bare hostnames with
+``host:address`` pairs that a source reported (``__main__.py`` builds them as
+``subdomain + ':' + addr``); the address is an IP (v4 or v6) or a CNAME.
+"""
+
+import json
+
+from harrier.adapters import domain
+
+_REAL_REPORT = {
+    "asns": ["AS13335", "AS16276"],
+    "cmd": "-d kernel.org -b ... -f report",
+    "hosts": [
+        "1vger.kernel.org",
+        "alex.kernel.org",
+        "ams.mirrors.kernel.org",
+        "ams.mirrors.kernel.org:213.196.21.55",
+        "ams.mirrors.kernel.org:2a01:60a::1994:3:14",
+        "apparmor.wiki.kernel.org",
+        "apparmor.wiki.kernel.org:korg-mediawiki-prod.eba-ntb3jmid.us-west-2.elasticbeanstalk.com",
+        "archive.kernel.org",
+        "archive.kernel.org:199.204.44.194",
+        "archive.kernel.org:yul.archive.kernel.org",
+    ],
+    "interesting_urls": ["https://archive.kernel.org/", "https://git.kernel.org/"],
+    "ips": ["104.21.35.72", "104.21.79.192", "141.94.157.2"],
+    "shodan": [],
+}
+
+
+def _parse(tmp_path, report=_REAL_REPORT):
+    (tmp_path / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    return domain._parse_report(str(tmp_path), "kernel.org")
+
+
+def test_host_address_pairs_become_one_host_each(tmp_path):
+    findings = _parse(tmp_path)
+    hosts = [f.value for f in findings if f.raw["type"] == "host"]
+    # One finding per hostname; "host:1.2.3.4" is not a hostname.
+    assert hosts == ["1vger.kernel.org", "alex.kernel.org", "ams.mirrors.kernel.org",
+                     "apparmor.wiki.kernel.org", "archive.kernel.org"]
+    by_host = {f.value: f for f in findings}
+    # The address a source reported is kept, IPv6 included (split on the
+    # first colon only: a hostname has none).
+    assert by_host["ams.mirrors.kernel.org"].raw["addresses"] == [
+        "213.196.21.55", "2a01:60a::1994:3:14"]
+    assert by_host["archive.kernel.org"].raw["addresses"] == [
+        "199.204.44.194", "yul.archive.kernel.org"]
+    assert "addresses" not in by_host["alex.kernel.org"].raw
+
+
+def test_pair_without_bare_host_still_yields_the_host(tmp_path):
+    findings = _parse(tmp_path, {"hosts": ["mail.example.com:192.0.2.1"]})
+    assert [(f.value, f.raw["addresses"]) for f in findings] == [
+        ("mail.example.com", ["192.0.2.1"])]
+
+
+def test_report_without_emails_key_is_fine(tmp_path):
+    # 4.11.1 leaves "emails" out when it found none (json_dict['emails'] is
+    # set only if all_emails is non-empty).
+    assert "emails" not in _REAL_REPORT
+    assert not [f for f in _parse(tmp_path) if f.raw["type"] == "email"]
+
+
+def test_ips_asns_and_interesting_urls_are_findings(tmp_path):
+    # O29 (owner, 2026-11-21): these were in the report and dropped.
+    findings = _parse(tmp_path)
+    by_type: dict[str, list] = {}
+    for f in findings:
+        by_type.setdefault(f.raw["type"], []).append(f)
+    assert [f.value for f in by_type["ip"]] == [
+        "104.21.35.72", "104.21.79.192", "141.94.157.2"]
+    assert [f.value for f in by_type["asn"]] == ["AS13335", "AS16276"]
+    assert [f.value for f in by_type["url"]] == [
+        "https://archive.kernel.org/", "https://git.kernel.org/"]
+    for f in by_type["ip"] + by_type["asn"] + by_type["url"]:
+        assert f.confidence == "low" and f.source_tool == "theHarvester"
+        assert f.selector == "kernel.org"
+        # Not set as Finding.url: verify fetches finding URLs, and these
+        # are the target's own pages (Harrier only queries third parties).
+        assert f.url is None
+
+
+def test_junk_entries_in_the_new_lists_are_skipped(tmp_path):
+    findings = _parse(tmp_path, {"ips": ["192.0.2.1", 7, None, " "],
+                                 "asns": [{"x": 1}, "AS64500"],
+                                 "interesting_urls": "not-a-list"})
+    assert sorted((f.raw["type"], f.value) for f in findings) == [
+        ("asn", "AS64500"), ("ip", "192.0.2.1")]
+
+
+def test_graph_gives_the_new_types_their_own_nodes(tmp_path):
+    from harrier.graph import build_graph, to_cypher, to_graphml
+
+apply patch
+patch: completed
+/home/caleb/Projects/Harrier-wt-1214/tests/test_hardening_1214_domain.py
+diff --git a/src/harrier/adapters/domain.py b/src/harrier/adapters/domain.py
+index b0555fbf438f40d4a7ea2934627f1afbcdd7a97a..0227143aa29a89d2acb48296c0e47f139bf372cc
+--- a/src/harrier/adapters/domain.py
++++ b/src/harrier/adapters/domain.py
+@@ -118,9 +118,26 @@
+ 
+ def _validate_domain(selector: str) -> str:
+     s = validate_selector(selector)  # rejects shell metacharacters
+-    if "." not in s:
++    domain = s.lower()
++    if domain.endswith("."):
++        domain = domain[:-1]
++    labels = domain.split(".")
++    valid = (
++        len(domain) <= 253
++        and len(labels) >= 2
++        and all(
++            1 <= len(label) <= 63
++            and label[0] != "-"
++            and label[-1] != "-"
++            and all(char.isascii() and (char.isalpha() or char.isdigit() or char == "-")
++                    for char in label)
++            for label in labels
++        )
++        and not labels[-1].isdigit()
++    )
++    if not valid:
+         raise SelectorError(f"not a valid domain: {selector!r}")
+-    return s.lower()
++    return domain
+ 
+ 
+ @log_outcome
+diff --git a/tests/test_hardening_1214_domain.py b/tests/test_hardening_1214_domain.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c16b4b2e2befb90a6dc0d7b5b6603c515a64286e
+--- /dev/null
++++ b/tests/test_hardening_1214_domain.py
+@@ -0,0 +1,45 @@
++from __future__ import annotations
++
++import pytest
++
++from harrier.adapters import domain
++
++
++@pytest.mark.parametrize("selector", [
++    "10.0.0.1",
++    "a..b.test",
++    "-x.example.test",
++    "x-.example.test",
++    "localhost",
++    "a.123",
++    f"{'a' * 64}.example.test",
++    f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 62}",
++])
++def test_invalid_domains_are_rejected_before_binary_lookup(monkeypatch, selector):
++    def binary_must_not_be_checked(_binary):
++        pytest.fail("binary lookup happened before domain validation")
++
++    monkeypatch.setattr(domain, "binary_available", binary_must_not_be_checked)
++
++    result = domain.run(selector)
++
++    assert result.status == "error"
++    assert result.reason.startswith("not a valid domain:")
++
++
++@pytest.mark.parametrize("selector", [
++    "home.example.test",
++    "EXAMPLE.test",
++    "xn--bcher-kva.example.test",
++    "home.example.test.",
++])
++def test_valid_domains_return_unavailable_when_binary_missing(monkeypatch, selector):
++    monkeypatch.setattr(domain, "binary_available", lambda _binary: False)
++
++    result = domain.run(selector)
++
++    assert result.status == "unavailable"
++
++
++def test_validate_domain_strips_trailing_dot_and_lowercases():
++    assert domain._validate_domain("EXAMPLE.test.") == "example.test"
+
+exec
+/usr/bin/zsh -lc 'UV_CACHE_DIR=/tmp/harrier-uv-cache uv run --frozen pytest tests/test_hardening_1214_domain.py tests/test_harvester_real.py tests/test_adapters.py -q --tb=short -p no:cacheprovider' in /home/caleb/Projects/Harrier-wt-1214
+ exited 1 in 6177ms:
+..F.................................                                     [100%]
+=================================== FAILURES ===================================
+___ test_invalid_domains_are_rejected_before_binary_lookup[-x.example.test] ____
+tests/test_hardening_1214_domain.py:27: in test_invalid_domains_are_rejected_before_binary_lookup
+    assert result.reason.startswith("not a valid domain:")
+E   assert False
+E    +  where False = <built-in method startswith of str object at 0x7fc2dd18adb0>('not a valid domain:')
+E    +    where <built-in method startswith of str object at 0x7fc2dd18adb0> = "selector may not start with '-': '-x.example.test'".startswith
+E    +      where "selector may not start with '-': '-x.example.test'" = [].reason
+------------------------------ Captured log call -------------------------------
+WARNING  harrier.adapters.domain:__init__.py:145 adapter degraded status=error reason=selector may not start with '-': '-x.example.test'
+=========================== short test summary info ============================
+FAILED tests/test_hardening_1214_domain.py::test_invalid_domains_are_rejected_before_binary_lookup[-x.example.test]
+1 failed, 35 passed in 1.72s
+
+apply patch
+patch: completed
+/home/caleb/Projects/Harrier-wt-1214/src/harrier/adapters/domain.py
+diff --git a/src/harrier/adapters/domain.py b/src/harrier/adapters/domain.py
+index b0555fbf438f40d4a7ea2934627f1afbcdd7a97a..2e876bd884b63f245aaa9af6c9d89c2ddaa9a9ad
+--- a/src/harrier/adapters/domain.py
++++ b/src/harrier/adapters/domain.py
+@@ -117,10 +117,29 @@
+ 
+ 
+ def _validate_domain(selector: str) -> str:
++    if isinstance(selector, str) and selector.startswith("-"):
++        raise SelectorError(f"not a valid domain: {selector!r}")
+     s = validate_selector(selector)  # rejects shell metacharacters
+-    if "." not in s:
++    domain = s.lower()
++    if domain.endswith("."):
++        domain = domain[:-1]
++    labels = domain.split(".")
++    valid = (
++        len(domain) <= 253
++        and len(labels) >= 2
++        and all(
++            1 <= len(label) <= 63
++            and label[0] != "-"
++            and label[-1] != "-"
++            and all(char.isascii() and (char.isalpha() or char.isdigit() or char == "-")
++                    for char in label)
++            for label in labels
++        )
++        and not labels[-1].isdigit()
++    )
++    if not valid:
+         raise SelectorError(f"not a valid domain: {selector!r}")
+-    return s.lower()
++    return domain
+ 
+ 
+ @log_outcome
+diff --git a/tests/test_hardening_1214_domain.py b/tests/test_hardening_1214_domain.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c16b4b2e2befb90a6dc0d7b5b6603c515a64286e
+--- /dev/null
++++ b/tests/test_hardening_1214_domain.py
+@@ -0,0 +1,45 @@
++from __future__ import annotations
++
++import pytest
++
++from harrier.adapters import domain
++
++
++@pytest.mark.parametrize("selector", [
++    "10.0.0.1",
++    "a..b.test",
++    "-x.example.test",
++    "x-.example.test",
++    "localhost",
++    "a.123",
++    f"{'a' * 64}.example.test",
++    f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 62}",
++])
++def test_invalid_domains_are_rejected_before_binary_lookup(monkeypatch, selector):
++    def binary_must_not_be_checked(_binary):
++        pytest.fail("binary lookup happened before domain validation")
++
++    monkeypatch.setattr(domain, "binary_available", binary_must_not_be_checked)
++
++    result = domain.run(selector)
++
++    assert result.status == "error"
++    assert result.reason.startswith("not a valid domain:")
++
++
++@pytest.mark.parametrize("selector", [
++    "home.example.test",
++    "EXAMPLE.test",
++    "xn--bcher-kva.example.test",
++    "home.example.test.",
++])
++def test_valid_domains_return_unavailable_when_binary_missing(monkeypatch, selector):
++    monkeypatch.setattr(domain, "binary_available", lambda _binary: False)
++
++    result = domain.run(selector)
++
++    assert result.status == "unavailable"
++
++
++def test_validate_domain_strips_trailing_dot_and_lowercases():
++    assert domain._validate_domain("EXAMPLE.test.") == "example.test"
+
+exec
+/usr/bin/zsh -lc 'UV_CACHE_DIR=/tmp/harrier-uv-cache uv run --frozen pytest tests/test_hardening_1214_domain.py tests/test_harvester_real.py tests/test_adapters.py -q --tb=short -p no:cacheprovider' in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 8388ms:
+....................................                                     [100%]
+36 passed in 1.51s
+
+codex
+The focused verification now passes. One edge case surfaced in testing: the shared selector guard rejects a leading hyphen before hostname validation, so I added a narrow precheck to preserve the spec’s `not a valid domain` error for that invalid label. I’m running the full suite now and will capture the baseline/full-suite status in the spec report.
+exec
+/usr/bin/zsh -lc 'UV_CACHE_DIR=/tmp/harrier-uv-cache uv run --frozen pytest -q --tb=short -p no:cacheprovider' in /home/caleb/Projects/Harrier-wt-1214
+exec
+/usr/bin/zsh -lc "ps -eo pid,etime,stat,comm | rg 'pytest|uv'" in /home/caleb/Projects/Harrier-wt-1214
+ exited 1 in 205ms:
+ exited 130 in 297734ms:
+..................................
+apply patch
+patch: completed
+/home/caleb/Projects/Harrier-wt-1214/project/specs/reports/13.md
+diff --git a/project/specs/reports/13.md b/project/specs/reports/13.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..6bd5acee23470019e70d3839aa8467caf11526eb
+--- /dev/null
++++ b/project/specs/reports/13.md
+@@ -0,0 +1,21 @@
++## Result
++
++done
++
++Tightened `_validate_domain` to lowercase domains, strip one optional trailing
++dot, and enforce ASCII DNS label syntax, label and total length limits, at
++least two labels, and a nonnumeric final label. Invalid hostnames return an
++`error` before checking the theHarvester binary. Added fake-only tests for the
++specified rejected and accepted selectors and the normalized return value.
++
++Choice: a leading-hyphen selector is classified as an invalid domain before
++the shared selector guard, so it receives the required `not a valid domain`
++message. Other selector safety checks remain in place.
++
++Verification: the focused command
++`uv run --frozen pytest tests/test_hardening_1214_domain.py tests/test_harvester_real.py tests/test_adapters.py -q --tb=short -p no:cacheprovider`
++passed (36 tests). The full suite was attempted twice; baseline emitted no
++output and was interrupted after more than two minutes, and the post-change
++run stalled after 34 tests with no further output and was interrupted after
++more than three minutes. `uv` required `UV_CACHE_DIR=/tmp/harrier-uv-cache`
++because its default cache location is read-only in this environment.
+diff --git a/src/harrier/adapters/domain.py b/src/harrier/adapters/domain.py
+index b0555fbf438f40d4a7ea2934627f1afbcdd7a97a..2e876bd884b63f245aaa9af6c9d89c2ddaa9a9ad
+--- a/src/harrier/adapters/domain.py
++++ b/src/harrier/adapters/domain.py
+@@ -117,10 +117,29 @@
+ 
+ 
+ def _validate_domain(selector: str) -> str:
++    if isinstance(selector, str) and selector.startswith("-"):
++        raise SelectorError(f"not a valid domain: {selector!r}")
+     s = validate_selector(selector)  # rejects shell metacharacters
+-    if "." not in s:
++    domain = s.lower()
++    if domain.endswith("."):
++        domain = domain[:-1]
++    labels = domain.split(".")
++    valid = (
++        len(domain) <= 253
++        and len(labels) >= 2
++        and all(
++            1 <= len(label) <= 63
++            and label[0] != "-"
++            and label[-1] != "-"
++            and all(char.isascii() and (char.isalpha() or char.isdigit() or char == "-")
++                    for char in label)
++            for label in labels
++        )
++        and not labels[-1].isdigit()
++    )
++    if not valid:
+         raise SelectorError(f"not a valid domain: {selector!r}")
+-    return s.lower()
++    return domain
+ 
+ 
+ @log_outcome
+diff --git a/tests/test_hardening_1214_domain.py b/tests/test_hardening_1214_domain.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c16b4b2e2befb90a6dc0d7b5b6603c515a64286e
+--- /dev/null
++++ b/tests/test_hardening_1214_domain.py
+@@ -0,0 +1,45 @@
++from __future__ import annotations
++
++import pytest
++
++from harrier.adapters import domain
++
++
++@pytest.mark.parametrize("selector", [
++    "10.0.0.1",
++    "a..b.test",
++    "-x.example.test",
++    "x-.example.test",
++    "localhost",
++    "a.123",
++    f"{'a' * 64}.example.test",
++    f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 62}",
++])
++def test_invalid_domains_are_rejected_before_binary_lookup(monkeypatch, selector):
++    def binary_must_not_be_checked(_binary):
++        pytest.fail("binary lookup happened before domain validation")
++
++    monkeypatch.setattr(domain, "binary_available", binary_must_not_be_checked)
++
++    result = domain.run(selector)
++
++    assert result.status == "error"
++    assert result.reason.startswith("not a valid domain:")
++
++
++@pytest.mark.parametrize("selector", [
++    "home.example.test",
++    "EXAMPLE.test",
++    "xn--bcher-kva.example.test",
++    "home.example.test.",
++])
++def test_valid_domains_return_unavailable_when_binary_missing(monkeypatch, selector):
++    monkeypatch.setattr(domain, "binary_available", lambda _binary: False)
++
++    result = domain.run(selector)
++
++    assert result.status == "unavailable"
++
++
++def test_validate_domain_strips_trailing_dot_and_lowercases():
++    assert domain._validate_domain("EXAMPLE.test.") == "example.test"
+
+exec
+/usr/bin/zsh -lc 'git diff -- src/harrier/adapters/domain.py tests/test_hardening_1214_domain.py project/specs/reports/13.md' in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 247ms:
+diff --git a/src/harrier/adapters/domain.py b/src/harrier/adapters/domain.py
+index b0555fb..2e876bd 100644
+--- a/src/harrier/adapters/domain.py
++++ b/src/harrier/adapters/domain.py
+@@ -117,10 +117,29 @@ def _validate_sources(sources) -> str:
+ 
+ 
+ def _validate_domain(selector: str) -> str:
++    if isinstance(selector, str) and selector.startswith("-"):
++        raise SelectorError(f"not a valid domain: {selector!r}")
+     s = validate_selector(selector)  # rejects shell metacharacters
+-    if "." not in s:
++    domain = s.lower()
++    if domain.endswith("."):
++        domain = domain[:-1]
++    labels = domain.split(".")
++    valid = (
++        len(domain) <= 253
++        and len(labels) >= 2
++        and all(
++            1 <= len(label) <= 63
++            and label[0] != "-"
++            and label[-1] != "-"
++            and all(char.isascii() and (char.isalpha() or char.isdigit() or char == "-")
++                    for char in label)
++            for label in labels
++        )
++        and not labels[-1].isdigit()
++    )
++    if not valid:
+         raise SelectorError(f"not a valid domain: {selector!r}")
+-    return s.lower()
++    return domain
+ 
+ 
+ @log_outcome
+
+exec
+/usr/bin/zsh -lc 'git status --short' in /home/caleb/Projects/Harrier-wt-1214
+ succeeded in 92ms:
+ M src/harrier/adapters/__init__.py
+ M src/harrier/adapters/domain.py
+ M src/harrier/sweep.py
+ M src/harrier/verify.py
+?? project/
+?? tests/test_hardening_1214_core.py
+?? tests/test_hardening_1214_domain.py
+?? tests/test_hardening_1214_render.py
+?? tests/test_hardening_1214_sweep.py
+
+codex
+Implemented Spec 13. Domain validation now enforces the requested hostname rules, normalizes case, and strips one trailing dot. Added fake-only tests in [test_hardening_1214_domain.py](/home/caleb/Projects/Harrier-wt-1214/tests/test_hardening_1214_domain.py) and recorded the result in [13.md](/home/caleb/Projects/Harrier-wt-1214/project/specs/reports/13.md).
+
+The focused suite passed: **36 tests**. The full-suite baseline and post-change run both stalled, so I recorded that in the report.
+tokens used
+19,231
+Implemented Spec 13. Domain validation now enforces the requested hostname rules, normalizes case, and strips one trailing dot. Added fake-only tests in [test_hardening_1214_domain.py](/home/caleb/Projects/Harrier-wt-1214/tests/test_hardening_1214_domain.py) and recorded the result in [13.md](/home/caleb/Projects/Harrier-wt-1214/project/specs/reports/13.md).
+
+The focused suite passed: **36 tests**. The full-suite baseline and post-change run both stalled, so I recorded that in the report.

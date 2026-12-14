@@ -219,14 +219,22 @@ def _decode_body(body: bytes, encoding: str | None) -> bytes | None:
     enc = (encoding or "").strip().lower()
     if enc in ("", "identity"):
         return body
+
+    def decompress_bounded(wbits: int) -> bytes:
+        decoder = zlib.decompressobj(wbits)
+        decoded = decoder.decompress(body, _RENDER_MAX_BODY + 1)
+        if len(decoded) > _RENDER_MAX_BODY or decoder.unconsumed_tail or not decoder.eof:
+            raise zlib.error("invalid or oversized compressed body")
+        return decoded
+
     try:
         if enc in ("gzip", "x-gzip"):
-            return zlib.decompress(body, 16 + zlib.MAX_WBITS)
+            return decompress_bounded(16 + zlib.MAX_WBITS)
         if enc == "deflate":
             try:
-                return zlib.decompress(body)
+                return decompress_bounded(zlib.MAX_WBITS)
             except zlib.error:
-                return zlib.decompress(body, -zlib.MAX_WBITS)
+                return decompress_bounded(-zlib.MAX_WBITS)
     except zlib.error:
         return None
     return None  # br/zstd/unknown: we can't hand Chromium a body we can't decode

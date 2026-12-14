@@ -87,6 +87,23 @@ None.
 
 - **O34. No test CI.** No `.github/workflows`; the 260-test suite ran only on the owner's machine. Fix: `.github/workflows/test.yml` runs `uv sync --frozen` and `pytest` on push to main and on PRs. Browser-dependent render tests skip cleanly when no Chromium is installed. Status: **done** (PR below, this branch `agent/1214-ci`).
 
+### STATUS CHECKPOINT (2026-12-14, for a resuming session)
+
+- Done and merged: PR #12 (test CI, O34), PR #13 (findings O35-O40, docs only).
+- O35-O40 implemented by Luna (specs 10-13, `project/specs/`), NOT merged. Pushed as WIP on
+  branch `agent/1214-hardening` (commits `35d9506` code+tests, `4ef5759` spec queue files),
+  draft PR. Worktree `/home/caleb/Projects/Harrier-wt-1214` is fully committed.
+- Spec states: 10 (O35, O36, O40) done, verified by runner, audit UNCLEAN (a pass was in
+  progress when stopped); 11 (O37) done, audit not run; 12 (O38) done, audit not run;
+  13 (O39) done, audit CLEAN. Full suite on the WIP: 292 passed.
+- Implementation note: spec 10 caps subprocess output by killing the tool and returning a
+  truncated result with a cap marker in stderr, not an `OutputTooLarge` exception (O36's
+  text says exception).
+- Resume needs Codex: owner paused it on 2026-12-14. When allowed:
+  `python3 /home/caleb/Projects/codex-luna/run_specs.py --repo /home/caleb/Projects/Harrier-wt-1214 --audit 5`,
+  read `reports/NN.audit.md`, rerun `uv run --frozen pytest -q`, mark the PR ready, merge on
+  green CI, mark O35-O40 done with the PR number, remove the worktree.
+
 ### Hardening review, 2026-12-14 (all open; none needs an owner decision)
 
 - **O35. Selectors reach the logs.** `log_outcome` (`adapters/__init__.py`) logs
