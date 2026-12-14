@@ -89,20 +89,20 @@ None.
 
 ### STATUS CHECKPOINT (2026-12-14, for a resuming session)
 
-- Done: PR #12 (test CI, O34), PR #13 (this review's findings, docs only).
-- O35-O40 implemented by Luna queue `project/specs/` (specs 10-13) in worktree
-  `/home/caleb/Projects/Harrier-wt-1214`, branch `agent/1214-hardening` (NOT yet committed
-  or pushed; `project/` is an untracked spec dir, never commit it).
-  Spec states: 10 (O35,O36,O40) done, 72 tests pass; 11 (O37) done; 12 (O38) done;
-  13 (O39) done. All four implemented, none audited yet. Note: spec 10 caps subprocess output
-  by killing the tool and returning a truncated result with a cap marker in stderr (not an
-  `OutputTooLarge` exception as O36's text says).
-- Audit (`--audit 5`) was started and may be running or interrupted; results are in
-  `project/specs/state/NN.audit-clean|audit-unclean` and `reports/NN.audit.md`.
-- To resume: `cd /home/caleb/Projects/Harrier-wt-1214`; if no `.audit-clean` for a spec,
-  `python3 /home/caleb/Projects/codex-luna/run_specs.py --repo . --audit 5`; then
-  `uv run --frozen pytest -q` (expect ~260 + new tests); `git add src tests docs`, commit,
-  push, open a PR, merge on green CI; mark O35-O40 done with the PR number; remove the worktree.
+- Done and merged: PR #12 (test CI, O34), PR #13 (findings O35-O40, docs only).
+- O35-O40 implemented by Luna (specs 10-13, `project/specs/`), NOT merged. Pushed as WIP on
+  branch `agent/1214-hardening` (commits `35d9506` code+tests, `4ef5759` spec queue files),
+  draft PR. Worktree `/home/caleb/Projects/Harrier-wt-1214` is fully committed.
+- Spec states: 10 (O35, O36, O40) done, verified by runner, audit UNCLEAN (a pass was in
+  progress when stopped); 11 (O37) done, audit not run; 12 (O38) done, audit not run;
+  13 (O39) done, audit CLEAN. Full suite on the WIP: 292 passed.
+- Implementation note: spec 10 caps subprocess output by killing the tool and returning a
+  truncated result with a cap marker in stderr, not an `OutputTooLarge` exception (O36's
+  text says exception).
+- Resume needs Codex: owner paused it on 2026-12-14. When allowed:
+  `python3 /home/caleb/Projects/codex-luna/run_specs.py --repo /home/caleb/Projects/Harrier-wt-1214 --audit 5`,
+  read `reports/NN.audit.md`, rerun `uv run --frozen pytest -q`, mark the PR ready, merge on
+  green CI, mark O35-O40 done with the PR number, remove the worktree.
 
 ### Hardening review, 2026-12-14 (all open; none needs an owner decision)
 
