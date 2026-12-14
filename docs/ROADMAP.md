@@ -87,6 +87,49 @@ None.
 
 - **O34. No test CI.** No `.github/workflows`; the 260-test suite ran only on the owner's machine. Fix: `.github/workflows/test.yml` runs `uv sync --frozen` and `pytest` on push to main and on PRs. Browser-dependent render tests skip cleanly when no Chromium is installed. Status: **done** (PR below, this branch `agent/1214-ci`).
 
+### Hardening review, 2026-12-14 (all open; none needs an owner decision)
+
+- **O35. Selectors reach the logs.** `log_outcome` (`adapters/__init__.py`) logs
+  the adapter's `reason`, but the validation errors quote the selector (`not a
+  valid phone number: '+1555...'`, same for email, domain, username) and
+  `exit_failure_reason` quotes a tool's stderr tail, which echoes the selector.
+  The docstring promises "selectors are not logged". Confirmed with fakes: a
+  bad phone/email logs the full value at WARNING to stderr. Fix: in the
+  wrapper, replace every occurrence of the call's selector (first positional
+  arg or `selector`/`name`/`first`/`last`/`email` kwarg, when a string) in the
+  logged reason with `<selector>`; the returned `reason` is unchanged.
+- **O36. Subprocess output is unbounded.** `_run_killable` uses
+  `communicate()`, so a runaway tool (or a hostile page echoed by one) can fill
+  memory before the timeout. Fix: read stdout/stderr through bounded reader
+  threads (cap 5 MB each, constant `MAX_OUTPUT_BYTES`); on exceeding the cap
+  kill the process group and raise a new `OutputTooLarge(Exception)` that the
+  adapters already degrade on via their generic handlers (map it to
+  `status="error"`, reason "output too large").
+- **O37. Decompression bomb in the render path.** `verify._decode_body` calls
+  `zlib.decompress` with no limit; the 5 MB wire cap (`_RENDER_MAX_BODY`) does
+  not bound the inflated size. Fix: `zlib.decompressobj` with `max_length`
+  `_RENDER_MAX_BODY`; return `None` (body dropped, as for br/zstd) when the
+  output would exceed it.
+- **O38. `person_sweep` harvests the email provider's domain.** With
+  `email="x@gmail.com"` it runs theHarvester against `gmail.com` (two minutes
+  of requests, nothing about the person). Decided by agent (owner may
+  revisit): skip the `domain` job when the email's domain is a well-known
+  public mail provider (a small constant set: gmail.com, googlemail.com,
+  outlook.com, hotmail.com, live.com, msn.com, yahoo.com, ymail.com, aol.com,
+  icloud.com, me.com, proton.me, protonmail.com, gmx.com, mail.com,
+  zoho.com) and add a `warnings` entry saying why. `sweep.py`.
+- **O39. `domain_harvest` accepts non-domains.** `_validate_domain` only needs
+  a dot, so IP literals (`10.0.0.1`), `a..b` and `-x.com`-style labels pass
+  to theHarvester. Decided by agent: require a hostname (labels of letters,
+  digits and inner hyphens, 1-63 chars, final label not all digits), reject IP
+  literals and empty labels, with a clear error. `adapters/domain.py`.
+- **O40. Harrier credentials leak to child tools.** `run_subprocess(env=None)`
+  inherits the whole environment, so sherlock, maigret, theHarvester and
+  PhoneInfoga receive `COURTLISTENER_TOKEN` and `FAMILYSEARCH_ACCESS_TOKEN`,
+  which only Harrier's own HTTP adapters use. Fix: always drop those two names
+  from the environment passed to children (whether `env` is None or given).
+  PhoneInfoga's own keys are untouched.
+
 ### Needs an owner decision
 
 None (O22-O26 and O30-O32 were decided by the agent on 2026-11-21 under the owner's standing order; see C52-C59).
