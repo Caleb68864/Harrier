@@ -447,6 +447,8 @@ def _hostile_launch(monkeypatch, chromium, public_port, internal_port, keep_kill
             args.append(a)
         args.append("--host-resolver-rules=" + ", ".join(
             pins + [f"MAP * 127.0.0.1:{internal_port}", "EXCLUDE 127.0.0.1"]))
+        if os.environ.get("HARRIER_DIAG"):
+            args += ["--enable-logging=stderr", "--v=1", "--log-net-log=/tmp/netlog-%d.json" % os.getpid()]
         kw["args"] = args
         if chromium:
             kw["executable_path"] = chromium

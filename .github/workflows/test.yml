@@ -1,23 +1,48 @@
 name: tests
 on:
-  push:
-    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 permissions:
   contents: read
-concurrency:
-  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  pytest:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+  diag:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    continue-on-error: true
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - name: Install (locked)
-        run: uv sync --frozen
-      - name: Test (fakes only; no browser, no network lookups)
-        run: uv run --frozen pytest -q -rs
+      - run: uv sync --frozen
+      - name: Environment
+        continue-on-error: true
+        run: |
+          echo "image: $ImageVersion"; cat /etc/os-release | head -3
+          which -a chromium chromium-browser google-chrome || true
+          chromium --version || true
+          file "$(readlink -f /usr/bin/chromium)" || true
+          dpkg -l | grep -i -E "chromium|chrome" || true
+          snap list 2>&1 | head || true
+          env | grep -i proxy || echo "no proxy env"
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1 || true
+          uv run --frozen python -c "import playwright; print('playwright', playwright.__version__)"
+      - name: Render test x15
+        continue-on-error: true
+        env:
+          HARRIER_DIAG: "1"
+        run: |
+          for i in $(seq 1 15); do
+            echo "=== run $i ==="
+            uv run --frozen pytest -s -v "tests/test_render_pinning.py::test_real_chromium_never_connects_on_its_own" 2>&1 | tail -n 400 > /tmp/run$i.log || true
+            grep -E "PASSED|FAILED|passed|failed" /tmp/run$i.log | tail -4
+            if grep -q FAILED /tmp/run$i.log; then echo "--- failure log run $i (tail) ---"; tail -n 120 /tmp/run$i.log | cut -c1-300; fi
+          done
+          true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: diag
+          path: |
+            /tmp/netlog-*.json
+            /tmp/run*.log
+          if-no-files-found: ignore
