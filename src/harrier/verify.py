@@ -452,7 +452,14 @@ def _render_page(url: str, timeout: int = _RENDER_TIMEOUT) -> str | None:
                     ctx.route_web_socket("**/*", _close_websocket)
                     page = ctx.new_page()
                     page.goto(final_url, timeout=timeout * 1000, wait_until="domcontentloaded")
-                    page.wait_for_timeout(1500)  # let client-side JS populate
+                    # Let client-side JS populate: wait for the page's own
+                    # requests to settle (bounded: pages that poll never idle),
+                    # then a short grace period. A fixed sleep alone raced on
+                    # slow CI runners.
+                    with contextlib.suppress(Exception):
+                        page.wait_for_load_state(
+                            "networkidle", timeout=min(4000, timeout * 1000))
+                    page.wait_for_timeout(1500)
                     return page.content()
                 finally:
                     if ctx is not None:
