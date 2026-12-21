@@ -14,12 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import Any, Iterable
 
 from harrier import assist
 from harrier import candidates as candidates_mod
 from harrier import tradecraft
-from harrier.adapters import AdapterResult
+from harrier.adapters import AdapterResult, redact_selectors
 from harrier.adapters import domain as domain_mod
 from harrier.adapters import email as email_mod
 from harrier.adapters import people_search as people_mod
@@ -117,12 +117,12 @@ _HEALTHY = {"ok", "empty", "blocked"}
 
 
 def _log_degraded(rows: list[tuple[str, str, list[Finding]]],
-                  reasons: list[str | None]) -> None:
+                  reasons: list[str | None], selectors: Iterable[str] = ()) -> None:
     """Log one structured line per degraded job (tool, status, cause)."""
     for (tool, status, _), why in zip(rows, reasons):
         if status not in _HEALTHY:
             log.warning("sweep job degraded tool=%s status=%s reason=%s",
-                        tool, status, why or "unspecified")
+                        tool, status, redact_selectors(why, selectors) or "unspecified")
 
 
 def _reason(result: Any) -> str | None:
@@ -285,7 +285,8 @@ def _person_sweep(
     raw = run_jobs_sync(jobs, max_concurrency=max_concurrency, timeout=135)
     rows = [_normalize(tool, result) for tool, result in raw]
     reasons = [_reason(result) for _, result in raw]
-    _log_degraded(rows, reasons)
+    _log_degraded(rows, reasons, [name, first, last, email, phone, maiden, married,
+                                  *nicknames, *cands])
 
     # 4) Merge + correlate.
     all_findings: list[Finding] = []

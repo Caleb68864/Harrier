@@ -157,12 +157,7 @@ def log_outcome(fn: Callable[..., Any]) -> Callable[..., Any]:
         selectors.extend(value for value in args[1:] if isinstance(value, str))
         if isinstance(kwargs.get("last"), str):
             selectors.append(kwargs["last"])
-        safe_reason = reason
-        if isinstance(safe_reason, str):
-            for selector in selectors:
-                selector = selector.strip()
-                if len(selector) >= 3:
-                    safe_reason = _replace_case_insensitive(safe_reason, selector, "<selector>")
+        safe_reason = redact_selectors(reason, selectors)
         if status is not None and status not in _HEALTHY:
             log.warning("adapter degraded status=%s reason=%s", status,
                         safe_reason or "unspecified")
@@ -204,6 +199,32 @@ def run_subprocess(args: list[str], timeout: int = DEFAULT_TIMEOUT,
 
 _POLL = 0.1  # seconds between cancel checks
 _OUTPUT_CAP_MARKER = "[harrier: output cap reached; process killed]"
+
+
+def _selector_forms(selector: str) -> list[str]:
+    """Every shape a selector can take once it reaches a log line: as given,
+    repr-escaped (``!r`` in validation errors), URL-quoted, and for phone
+    numbers the digits-only normalized form tools echo back."""
+    import re
+    from urllib.parse import quote, quote_plus
+
+    sel = selector.strip()
+    forms = {sel, repr(sel)[1:-1], quote(sel), quote(sel, safe=""), quote_plus(sel)}
+    digits = re.sub(r"\D", "", sel)
+    if len(digits) >= 7 and re.fullmatch(r"[\d\s().+\-]+", sel):
+        forms.update({digits, "+" + digits})
+    return sorted((f for f in forms if len(f) >= 3), key=len, reverse=True)
+
+
+def redact_selectors(text, selectors) -> Any:
+    """Replace every form of every selector in ``text`` with ``<selector>``."""
+    if not isinstance(text, str):
+        return text
+    for selector in selectors:
+        if isinstance(selector, str):
+            for form in _selector_forms(selector):
+                text = _replace_case_insensitive(text, form, "<selector>")
+    return text
 
 
 def _replace_case_insensitive(text: str, needle: str, replacement: str) -> str:
