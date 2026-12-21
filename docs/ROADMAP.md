@@ -91,6 +91,8 @@ None.
 
 O36 note: output cap kills the tool and returns truncated output with a marker in stderr instead of raising `OutputTooLarge` (decided by agent, owner may revisit).
 
+Open (from review): O41 sweep._log_degraded re-logs unredacted job reasons (redact there with the sweep's selectors); O42 redaction misses repr-escaped and normalized selector forms (phone normalized number, !r escapes).
+
 ### Old checkpoint (2026-12-14, superseded)
 
 - Done and merged: PR #12 (test CI, O34), PR #13 (findings O35-O40, docs only).

@@ -234,7 +234,6 @@ def _run_killable(args: list[str], limit: float,
         args,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         shell=False,
         env=env,
         start_new_session=(os.name == "posix"),
@@ -248,7 +247,7 @@ def _run_killable(args: list[str], limit: float,
             chunk = pipe.read(1024)
             if not chunk:
                 return
-            encoded = chunk.encode(errors="replace")
+            encoded = chunk
             remaining = MAX_OUTPUT_BYTES - len(buffers[name])
             if remaining > 0:
                 buffers[name].extend(encoded[:remaining])
@@ -277,13 +276,22 @@ def _run_killable(args: list[str], limit: float,
         for reader in readers:
             reader.join()
         raise
+    # A grandchild may hold the pipes open after the child exits: bound the
+    # wait, then kill the group rather than hang past the deadline.
     for reader in readers:
-        reader.join()
+        reader.join(timeout=2)
+    if any(r.is_alive() for r in readers):
+        _kill_tree(proc)
+        for reader in readers:
+            reader.join(timeout=2)
     out = bytes(buffers["stdout"]).decode(errors="replace")
     err = bytes(buffers["stderr"]).decode(errors="replace")
     if exceeded.is_set():
         err = f"{err.rstrip()}\n{_OUTPUT_CAP_MARKER}" if err else _OUTPUT_CAP_MARKER
-    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+    rc = proc.returncode
+    if exceeded.is_set() and rc == 0:
+        rc = -signal.SIGKILL  # truncated output must never look like success
+    return subprocess.CompletedProcess(args, rc, out, err)
 
 
 def as_text(value) -> str | None:

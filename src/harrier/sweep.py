@@ -260,7 +260,7 @@ def _person_sweep(
         jobs.append(("email", (lambda: email_mod.run(email))))
         dom = email.split("@")[-1] if "@" in email else None
         if dom:
-            normalized_dom = dom.strip().lower()
+            normalized_dom = dom.strip().lower().rstrip(".")
             if normalized_dom in PUBLIC_MAIL_DOMAINS:
                 warnings.append(
                     f"domain harvest skipped: {normalized_dom} is a public mail provider, "
