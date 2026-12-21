@@ -219,14 +219,22 @@ def _decode_body(body: bytes, encoding: str | None) -> bytes | None:
     enc = (encoding or "").strip().lower()
     if enc in ("", "identity"):
         return body
+
+    def decompress_bounded(wbits: int) -> bytes:
+        decoder = zlib.decompressobj(wbits)
+        decoded = decoder.decompress(body, _RENDER_MAX_BODY + 1)
+        if len(decoded) > _RENDER_MAX_BODY or decoder.unconsumed_tail or not decoder.eof:
+            raise zlib.error("invalid or oversized compressed body")
+        return decoded
+
     try:
         if enc in ("gzip", "x-gzip"):
-            return zlib.decompress(body, 16 + zlib.MAX_WBITS)
+            return decompress_bounded(16 + zlib.MAX_WBITS)
         if enc == "deflate":
             try:
-                return zlib.decompress(body)
+                return decompress_bounded(zlib.MAX_WBITS)
             except zlib.error:
-                return zlib.decompress(body, -zlib.MAX_WBITS)
+                return decompress_bounded(-zlib.MAX_WBITS)
     except zlib.error:
         return None
     return None  # br/zstd/unknown: we can't hand Chromium a body we can't decode
@@ -439,6 +447,10 @@ def _render_page(url: str, timeout: int = _RENDER_TIMEOUT) -> str | None:
                 ctx = None
                 try:
                     ctx = browser.new_context(user_agent=_UA, service_workers="block")
+                    # The fetch budget starts now, not before the launch: a cold
+                    # first Chromium start can take many seconds, and spending
+                    # the budget on it refused every sub-resource.
+                    router.deadline = time.monotonic() + timeout
                     # Context-wide, so popups and frames are covered too.
                     ctx.route("**/*", router)
                     ctx.route_web_socket("**/*", _close_websocket)

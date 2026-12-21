@@ -87,6 +87,29 @@ None.
 
 - **O34. No test CI.** No `.github/workflows`; the 260-test suite ran only on the owner's machine. Fix: `.github/workflows/test.yml` runs `uv sync --frozen` and `pytest` on push to main and on PRs. Browser-dependent render tests skip cleanly when no Chromium is installed. Status: **done** (PR below, this branch `agent/1214-ci`).
 
+### O35-O40 landed via PR #14 (2026-12-21, reviewed by Claude, 292 tests pass; spec run logs removed)
+
+O36 note: output cap kills the tool and returns truncated output with a marker in stderr instead of raising `OutputTooLarge` (decided by agent, owner may revisit).
+
+Done in PR #14: O41 (sweep's degraded-job log redacts the sweep's selectors) and O42 (redaction covers repr-escaped, URL-quoted and normalized phone forms, `redact_selectors`). Open: the repr-escape/normalized forms are only matched for the selectors the call knows about.
+
+### Old checkpoint (2026-12-14, superseded)
+
+- Done and merged: PR #12 (test CI, O34), PR #13 (findings O35-O40, docs only).
+- O35-O40 implemented by Luna (specs 10-13, `project/specs/`), NOT merged. Pushed as WIP on
+  branch `agent/1214-hardening` (commits `35d9506` code+tests, `4ef5759` spec queue files),
+  draft PR. Worktree `/home/caleb/Projects/Harrier-wt-1214` is fully committed.
+- Spec states: 10 (O35, O36, O40) done, verified by runner, audit UNCLEAN (a pass was in
+  progress when stopped); 11 (O37) done, audit not run; 12 (O38) done, audit not run;
+  13 (O39) done, audit CLEAN. Full suite on the WIP: 292 passed.
+- Implementation note: spec 10 caps subprocess output by killing the tool and returning a
+  truncated result with a cap marker in stderr, not an `OutputTooLarge` exception (O36's
+  text says exception).
+- Resume needs Codex: owner paused it on 2026-12-14. When allowed:
+  `python3 /home/caleb/Projects/codex-luna/run_specs.py --repo /home/caleb/Projects/Harrier-wt-1214 --audit 5`,
+  read `reports/NN.audit.md`, rerun `uv run --frozen pytest -q`, mark the PR ready, merge on
+  green CI, mark O35-O40 done with the PR number, remove the worktree.
+
 ### Hardening review, 2026-12-14 (all open; none needs an owner decision)
 
 - **O35. Selectors reach the logs.** `log_outcome` (`adapters/__init__.py`) logs
@@ -186,3 +209,4 @@ O24 live-site verification and the O1d residual-risk decision remain open.
 ### 2026-12-21 CI hygiene (Decided by agent, owner may revisit)
 - CI skips draft PRs (`ready_for_review` trigger, job `if`, concurrency group) so WIP pushes send no failure emails.
 - `tests/test_render_pinning.py::test_real_chromium_never_connects_on_its_own` failed on the runner only (empty `#loc`): the render slept a fixed 1500 ms after `domcontentloaded`. `verify._render_page` now waits (bounded, 4 s) for network idle first. Reproduced as a timing race; not reproducible locally.
+- **O43 (open, fix unproven, blocks PR #14 merge):** the real-Chromium render test failed on the runner in about 4 of 6 PR runs (also on a branch with main's source), always the first-launched `with-proxy-killswitch` variant, rendered `#loc` empty. Diagnostics (PR #17/#18, closed): 15 isolated runs, 12 warm full runs and 22 cold unfixed matrix jobs all passed, so the flake was never reproduced. Defect found by reading the code: `_render_page` started the router's fetch budget before `chromium.launch()`, so a slow cold launch could leave no budget and every sub-resource was refused (script never ran). Fixed (budget starts after launch; test `tests/test_render_launch_budget.py` fails without it). Whether this is the runner failure is unproven; next step is mark #14 ready once and watch the real job.
