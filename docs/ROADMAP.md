@@ -205,3 +205,7 @@ Original decision entries remain historical records.
 - **Confirmed:** O31: `generate_candidates` errors on bad input.
 
 O24 live-site verification and the O1d residual-risk decision remain open.
+
+### 2026-12-21 CI hygiene (Decided by agent, owner may revisit)
+- CI skips draft PRs (`ready_for_review` trigger, job `if`, concurrency group) so WIP pushes send no failure emails.
+- `tests/test_render_pinning.py::test_real_chromium_never_connects_on_its_own` failed on the runner only (empty `#loc`): the render slept a fixed 1500 ms after `domcontentloaded`. `verify._render_page` now waits (bounded, 4 s) for network idle first. Reproduced as a timing race; not reproducible locally.
