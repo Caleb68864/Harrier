@@ -25,16 +25,16 @@ jobs:
           env | grep -i proxy || echo "no proxy env"
           cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1 || true
           uv run --frozen python -c "import playwright; print('playwright', playwright.__version__)"
-      - name: Render test x15
+      - name: Full suite x6
         continue-on-error: true
         env:
           HARRIER_DIAG: "1"
         run: |
-          for i in $(seq 1 15); do
-            echo "=== run $i ==="
-            uv run --frozen pytest -s -v "tests/test_render_pinning.py::test_real_chromium_never_connects_on_its_own" 2>&1 | tail -n 400 > /tmp/run$i.log || true
-            grep -E "PASSED|FAILED|passed|failed" /tmp/run$i.log | tail -4
-            if grep -q FAILED /tmp/run$i.log; then echo "--- failure log run $i (tail) ---"; tail -n 120 /tmp/run$i.log | cut -c1-300; fi
+          for i in $(seq 1 6); do
+            echo "=== suite $i ==="
+            uv run --frozen pytest -q -rf -s -p no:cacheprovider > /tmp/run$i.log 2>&1 || true
+            tail -n 3 /tmp/run$i.log | cut -c1-200
+            if grep -q "^FAILED" /tmp/run$i.log; then echo "--- failure run $i ---"; grep -n "^FAILED" /tmp/run$i.log; grep -E "^\[[0-9]+:[0-9]+/|ERROR:|net::|Failed to|console" /tmp/run$i.log | head -60 | cut -c1-300; fi
           done
           true
       - uses: actions/upload-artifact@v4
