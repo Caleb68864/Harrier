@@ -447,6 +447,10 @@ def _render_page(url: str, timeout: int = _RENDER_TIMEOUT) -> str | None:
                 ctx = None
                 try:
                     ctx = browser.new_context(user_agent=_UA, service_workers="block")
+                    # The fetch budget starts now, not before the launch: a cold
+                    # first Chromium start can take many seconds, and spending
+                    # the budget on it refused every sub-resource.
+                    router.deadline = time.monotonic() + timeout
                     # Context-wide, so popups and frames are covered too.
                     ctx.route("**/*", router)
                     ctx.route_web_socket("**/*", _close_websocket)
