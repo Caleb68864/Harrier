@@ -25,17 +25,21 @@ jobs:
           env | grep -i proxy || echo "no proxy env"
           cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1 || true
           uv run --frozen python -c "import playwright; print('playwright', playwright.__version__)"
-      - name: Full suite x6
+      - name: Exact CI command, plain then under load
         continue-on-error: true
-        env:
-          HARRIER_DIAG: "1"
         run: |
-          for i in $(seq 1 6); do
-            echo "=== suite $i ==="
-            uv run --frozen pytest -q -rf -s -p no:cacheprovider > /tmp/run$i.log 2>&1 || true
-            tail -n 3 /tmp/run$i.log | cut -c1-200
-            if grep -q "^FAILED" /tmp/run$i.log; then echo "--- failure run $i ---"; grep -n "^FAILED" /tmp/run$i.log; grep -E "^\[[0-9]+:[0-9]+/|ERROR:|net::|Failed to|console" /tmp/run$i.log | head -60 | cut -c1-300; fi
+          nproc
+          for i in 1 2 3 4 5 6; do
+            if [ $i -ge 4 ]; then
+              for h in $(seq 1 $(( $(nproc) * 2 ))); do (timeout 120 sh -c 'while :; do :; done' &) ; done
+              echo "(load on)"
+            fi
+            echo "=== ci-cmd $i ==="
+            uv run --frozen pytest -q -rs > /tmp/run$i.log 2>&1 || true
+            tail -n 2 /tmp/run$i.log | cut -c1-200
+            if grep -q "^FAILED\|failed" /tmp/run$i.log; then echo "--- failure run $i ---"; grep -n "^E  \|^FAILED\|Error" /tmp/run$i.log | head -30 | cut -c1-400; fi
           done
+          pkill -f "while :" || true
           true
       - uses: actions/upload-artifact@v4
         if: always()
