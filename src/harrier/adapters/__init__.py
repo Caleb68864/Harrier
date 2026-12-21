@@ -22,7 +22,6 @@ import os
 import shutil
 import signal
 import subprocess
-import threading
 import time
 from typing import Any, Callable, Iterable
 
@@ -34,8 +33,6 @@ DEFAULT_TIMEOUT = 30
 # unavailable), and an unbounded value could hang a direct MCP tool call.
 MIN_TIMEOUT = 1
 MAX_TIMEOUT = 300
-MAX_OUTPUT_BYTES = 5_000_000
-HARRIER_SECRET_ENV = ("COURTLISTENER_TOKEN", "FAMILYSEARCH_ACCESS_TOKEN")
 
 
 def clamp_timeout(timeout, default: int = DEFAULT_TIMEOUT) -> int:
@@ -144,32 +141,13 @@ def log_outcome(fn: Callable[..., Any]) -> Callable[..., Any]:
             log.exception("adapter raised (contract breach)")
             raise
         status, reason = _outcome(result)
-        selectors = []
-        if args and isinstance(args[0], str):
-            selectors.append(args[0])
-        else:
-            for key in ("selector", "name", "email", "first"):
-                value = kwargs.get(key)
-                if isinstance(value, str):
-                    selectors.append(value)
-                    break
-        # Name based adapters may pass first and last names separately.
-        selectors.extend(value for value in args[1:] if isinstance(value, str))
-        if isinstance(kwargs.get("last"), str):
-            selectors.append(kwargs["last"])
-        safe_reason = reason
-        if isinstance(safe_reason, str):
-            for selector in selectors:
-                selector = selector.strip()
-                if len(selector) >= 3:
-                    safe_reason = _replace_case_insensitive(safe_reason, selector, "<selector>")
         if status is not None and status not in _HEALTHY:
             log.warning("adapter degraded status=%s reason=%s", status,
-                        safe_reason or "unspecified")
+                        reason or "unspecified")
         elif reason and status != "blocked":
             # A blocked result's reason is the manual step, which quotes the
             # searched name; it's by design, so leave it out of the log.
-            log.info("adapter note status=%s reason=%s", status, safe_reason)
+            log.info("adapter note status=%s reason=%s", status, reason)
         return result
 
     return wrapper
@@ -196,19 +174,11 @@ def run_subprocess(args: list[str], timeout: int = DEFAULT_TIMEOUT,
     if not isinstance(args, list):  # guardrail: never accept a shell string
         raise SelectorError("subprocess args must be a list, never a shell string")
     from harrier.runner import job_remaining
-    child_env = dict(os.environ if env is None else env)
-    for key in HARRIER_SECRET_ENV:
-        child_env.pop(key, None)
-    return _run_killable(args, job_remaining(clamp_timeout(timeout)), child_env)
+
+    return _run_killable(args, job_remaining(clamp_timeout(timeout)), env)
 
 
 _POLL = 0.1  # seconds between cancel checks
-_OUTPUT_CAP_MARKER = "[harrier: output cap reached; process killed]"
-
-
-def _replace_case_insensitive(text: str, needle: str, replacement: str) -> str:
-    import re
-    return re.sub(re.escape(needle), lambda _: replacement, text, flags=re.IGNORECASE)
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -234,64 +204,26 @@ def _run_killable(args: list[str], limit: float,
         args,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        text=True,
         shell=False,
-        env=env,
+        env=env,  # None: inherit
         start_new_session=(os.name == "posix"),
     )
     deadline = time.monotonic() + limit
-    exceeded = threading.Event()
-    buffers = {"stdout": bytearray(), "stderr": bytearray()}
-
-    def drain(name: str, pipe) -> None:
-        while True:
-            chunk = pipe.read(1024)
-            if not chunk:
-                return
-            encoded = chunk
-            remaining = MAX_OUTPUT_BYTES - len(buffers[name])
-            if remaining > 0:
-                buffers[name].extend(encoded[:remaining])
-            if len(encoded) > remaining:
-                exceeded.set()
-                _kill_tree(proc)
-
-    readers = [threading.Thread(target=drain, args=(name, pipe), daemon=True)
-               for name, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr))]
-    for reader in readers:
-        reader.start()
     try:
         while True:
-            if exceeded.is_set():
-                _kill_tree(proc)
-                proc.wait()
+            left = deadline - time.monotonic()
+            try:
+                out, err = proc.communicate(timeout=max(0.01, min(_POLL, left)))
                 break
-            if proc.poll() is not None:
-                break
-            if job_cancelled() or time.monotonic() >= deadline:
-                raise subprocess.TimeoutExpired(args, limit) from None
-            time.sleep(min(_POLL, max(0.01, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                if job_cancelled() or time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(args, limit) from None
     except BaseException:
         _kill_tree(proc)
-        proc.wait()
-        for reader in readers:
-            reader.join()
+        proc.communicate()  # reap; pipes close once the group is dead
         raise
-    # A grandchild may hold the pipes open after the child exits: bound the
-    # wait, then kill the group rather than hang past the deadline.
-    for reader in readers:
-        reader.join(timeout=2)
-    if any(r.is_alive() for r in readers):
-        _kill_tree(proc)
-        for reader in readers:
-            reader.join(timeout=2)
-    out = bytes(buffers["stdout"]).decode(errors="replace")
-    err = bytes(buffers["stderr"]).decode(errors="replace")
-    if exceeded.is_set():
-        err = f"{err.rstrip()}\n{_OUTPUT_CAP_MARKER}" if err else _OUTPUT_CAP_MARKER
-    rc = proc.returncode
-    if exceeded.is_set() and rc == 0:
-        rc = -signal.SIGKILL  # truncated output must never look like success
-    return subprocess.CompletedProcess(args, rc, out, err)
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
 def as_text(value) -> str | None:

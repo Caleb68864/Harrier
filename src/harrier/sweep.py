@@ -33,11 +33,6 @@ from harrier.verify import verify_findings
 
 # Candidate budget per depth level (keeps the fan-out bounded).
 _BUDGET = {"quick": 8, "deep": 25}
-PUBLIC_MAIL_DOMAINS = frozenset({
-    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
-    "msn.com", "yahoo.com", "ymail.com", "aol.com", "icloud.com", "me.com",
-    "proton.me", "protonmail.com", "gmx.com", "mail.com", "zoho.com",
-})
 
 # Username existence hits below this distinctiveness are generic noise (a common
 # handle being "taken" is near-zero identity evidence) and are suppressed from
@@ -260,14 +255,7 @@ def _person_sweep(
         jobs.append(("email", (lambda: email_mod.run(email))))
         dom = email.split("@")[-1] if "@" in email else None
         if dom:
-            normalized_dom = dom.strip().lower().rstrip(".")
-            if normalized_dom in PUBLIC_MAIL_DOMAINS:
-                warnings.append(
-                    f"domain harvest skipped: {normalized_dom} is a public mail provider, "
-                    "not the person's own domain"
-                )
-            else:
-                jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
+            jobs.append(("domain", (lambda d=dom: domain_mod.run(d))))
     if phone:
         jobs.append(("phone", (lambda: phone_mod.run(phone))))
     # People-search always participates (consent-gated inside the adapter).

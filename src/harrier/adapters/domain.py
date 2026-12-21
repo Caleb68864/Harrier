@@ -117,29 +117,10 @@ def _validate_sources(sources) -> str:
 
 
 def _validate_domain(selector: str) -> str:
-    if isinstance(selector, str) and selector.startswith("-"):
-        raise SelectorError(f"not a valid domain: {selector!r}")
     s = validate_selector(selector)  # rejects shell metacharacters
-    domain = s.lower()
-    if domain.endswith("."):
-        domain = domain[:-1]
-    labels = domain.split(".")
-    valid = (
-        len(domain) <= 253
-        and len(labels) >= 2
-        and all(
-            1 <= len(label) <= 63
-            and label[0] != "-"
-            and label[-1] != "-"
-            and all(char.isascii() and (char.isalpha() or char.isdigit() or char == "-")
-                    for char in label)
-            for label in labels
-        )
-        and not labels[-1].isdigit()
-    )
-    if not valid:
+    if "." not in s:
         raise SelectorError(f"not a valid domain: {selector!r}")
-    return domain
+    return s.lower()
 
 
 @log_outcome
