@@ -13,33 +13,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --frozen
-      - name: Environment
+      - name: Cold-start reproduction
         continue-on-error: true
         run: |
-          echo "image: $ImageVersion"; cat /etc/os-release | head -3
-          which -a chromium chromium-browser google-chrome || true
-          chromium --version || true
-          file "$(readlink -f /usr/bin/chromium)" || true
-          dpkg -l | grep -i -E "chromium|chrome" || true
-          snap list 2>&1 | head || true
-          env | grep -i proxy || echo "no proxy env"
-          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1 || true
-          uv run --frozen python -c "import playwright; print('playwright', playwright.__version__)"
-      - name: Exact CI command, plain then under load
-        continue-on-error: true
-        run: |
-          nproc
-          for i in 1 2 3 4 5 6; do
-            if [ $i -ge 4 ]; then
-              for h in $(seq 1 $(( $(nproc) * 2 ))); do (timeout 120 sh -c 'while :; do :; done' &) ; done
-              echo "(load on)"
-            fi
-            echo "=== ci-cmd $i ==="
-            uv run --frozen pytest -q -rs > /tmp/run$i.log 2>&1 || true
-            tail -n 2 /tmp/run$i.log | cut -c1-200
-            if grep -q "^FAILED\|failed" /tmp/run$i.log; then echo "--- failure run $i ---"; grep -n "^E  \|^FAILED\|Error" /tmp/run$i.log | head -30 | cut -c1-400; fi
+          for i in 1 2 3 4; do
+            sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
+            echo "=== cold $i ==="
+            uv run --frozen pytest -q -rf tests/test_render_pinning.py -k real_chromium > /tmp/run$i.log 2>&1 || true
+            tail -n 3 /tmp/run$i.log | cut -c1-300
+            grep -n "^E  " /tmp/run$i.log | head -5 | cut -c1-300
           done
-          pkill -f "while :" || true
           true
       - uses: actions/upload-artifact@v4
         if: always()
