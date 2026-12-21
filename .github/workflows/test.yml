@@ -8,28 +8,37 @@ jobs:
   diag:
     runs-on: ubuntu-latest
     continue-on-error: true
-    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --frozen
-      - name: Cold-start reproduction
+      - name: Install (locked)
+        run: uv sync --frozen
+      - name: Test exact, capture on failure
         continue-on-error: true
+        env:
+          HARRIER_DIAG: "1"
         run: |
-          for i in 1 2 3 4; do
-            sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
-            echo "=== cold $i ==="
-            uv run --frozen pytest -q -rf tests/test_render_pinning.py -k real_chromium > /tmp/run$i.log 2>&1 || true
-            tail -n 3 /tmp/run$i.log | cut -c1-300
-            grep -n "^E  " /tmp/run$i.log | head -5 | cut -c1-300
-          done
+          uv run --frozen pytest -q -rs > /tmp/out.log 2>&1 || true
+          tail -n 3 /tmp/out.log | cut -c1-300
+          if grep -q "^FAILED\|failed" /tmp/out.log; then
+            echo "##### FAILURE n=${{ matrix.n }}"
+            grep -n "^FAILED\|^E  " /tmp/out.log | head -20 | cut -c1-600
+            grep -v "^\\.\\|^$" /tmp/out.log | grep -i "console\|net::\|ERR_\|proxy\|route\|blocked\|Failed to" | head -60 | cut -c1-300
+            echo "##### netlog tail"; ls -la /tmp/netlog-*.json 2>/dev/null | head
+            for f in /tmp/netlog-*.json; do python3 - "$f" <<'P'
+import json,sys
+t=open(sys.argv[1],errors="replace").read()
+print(sys.argv[1], len(t))
+import re
+for m in re.finditer(r'"(?:net_error|description|url)":"?([^",}]{0,120})', t):
+    s=m.group(0)
+    if "example" in s or "ERR_" in s or "error" in s.lower(): print(s)
+P
+            done 2>/dev/null | head -80
+          fi
           true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        continue-on-error: true
-        with:
-          name: diag
-          path: |
-            /tmp/netlog-*.json
-            /tmp/run*.log
-          if-no-files-found: ignore
