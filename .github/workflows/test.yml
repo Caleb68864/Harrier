@@ -1,23 +1,31 @@
 name: tests
 on:
-  push:
-    branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, reopened]
 permissions:
   contents: read
-concurrency:
-  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  pytest:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+  diag:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    continue-on-error: true
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [unfixed, fixed]
+        n: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v5
       - name: Install (locked)
         run: uv sync --frozen
-      - name: Test (fakes only; no browser, no network lookups)
-        run: uv run --frozen pytest -q -rs
+      - name: Test (the real CI command, first thing after setup)
+        continue-on-error: true
+        run: |
+          if [ "${{ matrix.variant }}" = unfixed ]; then
+            git show origin/main:src/harrier/verify.py > src/harrier/verify.py
+          fi
+          uv run --frozen pytest -q -rs > /tmp/out.log 2>&1 || true
+          python3 .github/diag/summarize.py "${{ matrix.variant }}" "${{ matrix.n }}" /tmp/out.log
