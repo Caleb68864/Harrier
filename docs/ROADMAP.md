@@ -87,7 +87,11 @@ None.
 
 - **O34. No test CI.** No `.github/workflows`; the 260-test suite ran only on the owner's machine. Fix: `.github/workflows/test.yml` runs `uv sync --frozen` and `pytest` on push to main and on PRs. Browser-dependent render tests skip cleanly when no Chromium is installed. Status: **done** (PR below, this branch `agent/1214-ci`).
 
-### STATUS CHECKPOINT (2026-12-14, for a resuming session)
+### O35-O40 landed via PR #14 (2026-12-21, reviewed by Claude, 292 tests pass; spec run logs removed)
+
+O36 note: output cap kills the tool and returns truncated output with a marker in stderr instead of raising `OutputTooLarge` (decided by agent, owner may revisit).
+
+### Old checkpoint (2026-12-14, superseded)
 
 - Done and merged: PR #12 (test CI, O34), PR #13 (findings O35-O40, docs only).
 - O35-O40 implemented by Luna (specs 10-13, `project/specs/`), NOT merged. Pushed as WIP on
