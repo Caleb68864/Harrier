@@ -65,3 +65,26 @@ def test_email_without_at_sign_has_no_domain_job(monkeypatch):
     assert ("email", "alex-example") in calls
     assert not any(tool == "domain" for tool, _ in calls)
     assert not result["warnings"]
+
+
+def test_degraded_log_redacts_email_domain_and_city(monkeypatch, caplog):
+    import logging
+
+    def domain_run(value):
+        return AdapterResult(status="error", tool="domain",
+                             reason="harvester failed for home.example.test near Springfield")
+
+    def run_jobs(jobs, **kwargs):
+        return [(tool, job()) for tool, job in jobs]
+
+    monkeypatch.setattr(sweep.email_mod, "run",
+                        lambda v: AdapterResult(status="empty", tool="email"))
+    monkeypatch.setattr(sweep.domain_mod, "run", domain_run)
+    monkeypatch.setattr(sweep.people_mod, "run", lambda *a, **k: {"findings": [], "status": "blocked"})
+    monkeypatch.setattr(sweep, "run_jobs_sync", run_jobs)
+    with caplog.at_level(logging.WARNING):
+        sweep.person_sweep("Alex Example", email="alex@home.example.test",
+                           city="Springfield", permute=False)
+    assert "home.example.test" not in caplog.text
+    assert "Springfield" not in caplog.text
+    assert "harvester failed" in caplog.text

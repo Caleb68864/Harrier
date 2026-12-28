@@ -286,6 +286,7 @@ def _person_sweep(
     rows = [_normalize(tool, result) for tool, result in raw]
     reasons = [_reason(result) for _, result in raw]
     _log_degraded(rows, reasons, [name, first, last, email, phone, maiden, married,
+                                  city_or_state, email.split("@")[-1] if email and "@" in email else None,
                                   *nicknames, *cands])
 
     # 4) Merge + correlate.

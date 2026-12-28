@@ -294,8 +294,10 @@ def _run_killable(args: list[str], limit: float,
     except BaseException:
         _kill_tree(proc)
         proc.wait()
+        # Bounded: a descendant outside the process group can keep the pipes
+        # open; the timeout must still reach the caller.
         for reader in readers:
-            reader.join()
+            reader.join(timeout=2)
         raise
     # A grandchild may hold the pipes open after the child exits: bound the
     # wait, then kill the group rather than hang past the deadline.

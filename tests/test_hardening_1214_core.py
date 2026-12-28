@@ -135,3 +135,15 @@ def test_sweep_degraded_log_redacts_selectors(caplog):
         sweep._log_degraded(rows, ["not a valid phone number: '+15550100100'"],
                             ["+15550100100"])
     assert "+15550100100" not in caplog.text and "<selector>" in caplog.text
+
+
+def test_run_subprocess_timeout_not_held_by_escaped_grandchild():
+    # A grandchild that leaves the process group keeps the pipes open; the
+    # timeout must still reach the caller instead of hanging on the reader.
+    code = ("import subprocess,sys,time;"
+            "subprocess.Popen([sys.executable,'-c','import time;time.sleep(12)'],"
+            "start_new_session=True);time.sleep(30)")
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        adapters.run_subprocess([sys.executable, "-c", code], timeout=1)
+    assert time.monotonic() - started < 8

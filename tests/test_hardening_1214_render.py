@@ -44,3 +44,23 @@ def test_decode_identity_returns_original_body() -> None:
 def test_decode_rejects_truncated_gzip() -> None:
     body = _compressed(b"truncated stream", 16 + zlib.MAX_WBITS)[:-4]
     assert _decode_body(body, "gzip") is None
+
+
+def test_render_unavailable_log_hides_url(monkeypatch, caplog):
+    import logging
+
+    from harrier import runner, verify
+
+    def boom(fn):
+        raise RuntimeError("net::ERR_FAILED at https://site.example/u/alice-secret")
+
+    monkeypatch.setattr(verify, "_pinned_target",
+                        lambda url: ("https", "site.example", 443, "93.184.216.34"))
+    monkeypatch.setattr(runner, "run_in_thread", boom)
+    with caplog.at_level(logging.WARNING):
+        try:
+            verify._render_page("https://site.example/u/alice-secret")
+        except verify.RenderUnavailable:
+            pass
+    assert "alice-secret" not in caplog.text
+    assert "net::ERR_FAILED" in caplog.text
