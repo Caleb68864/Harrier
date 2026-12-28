@@ -19,6 +19,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -211,9 +212,19 @@ def _selector_forms(selector: str) -> list[str]:
 
     sel = selector.strip()
     forms = {sel, repr(sel)[1:-1], quote(sel), quote(sel, safe=""), quote_plus(sel)}
+    # Tools echo a domain without its trailing dot.
+    if sel.endswith("."):
+        forms.add(sel.rstrip("."))
     digits = re.sub(r"\D", "", sel)
     if len(digits) >= 7 and re.fullmatch(r"[\d\s().+\-]+", sel):
         forms.update({digits, "+" + digits})
+        # National shapes tools print: drop a leading 1, then the usual groupings.
+        national = digits[1:] if len(digits) == 11 and digits[0] == "1" else digits
+        if len(national) == 10:
+            a, b, c = national[:3], national[3:6], national[6:]
+            forms.update({national, f"({a}) {b}-{c}", f"({a}){b}-{c}", f"{a}-{b}-{c}",
+                          f"{a}.{b}.{c}", f"{a} {b} {c}", f"1-{a}-{b}-{c}",
+                          f"+1 {a} {b} {c}", f"+1 ({a}) {b}-{c}"})
     return sorted((f for f in forms if len(f) >= 3), key=len, reverse=True)
 
 
@@ -228,9 +239,16 @@ def redact_selectors(text, selectors) -> Any:
     return text
 
 
+_SHORT_FORM = 4  # forms this short only match as whole tokens
+
+
 def _replace_case_insensitive(text: str, needle: str, replacement: str) -> str:
     import re
-    return re.sub(re.escape(needle), lambda _: replacement, text, flags=re.IGNORECASE)
+    pattern = re.escape(needle)
+    if len(needle) <= _SHORT_FORM:
+        # "Tim" must not eat "timed out" or the "selector" in "<selector>".
+        pattern = rf"(?<![A-Za-z0-9]){pattern}(?![A-Za-z0-9])"
+    return re.sub(pattern, lambda _: replacement, text, flags=re.IGNORECASE)
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -264,20 +282,50 @@ def _run_killable(args: list[str], limit: float,
     exceeded = threading.Event()
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
 
+    stop = threading.Event()
+
     def drain(name: str, pipe) -> None:
-        while True:
-            chunk = pipe.read(1024)
+        # Never kills: the owner thread does, while the child is still ours.
+        # A reader abandoned after the bounded join sees ``stop`` and exits
+        # instead of lingering on a pipe an escaped grandchild holds open.
+        fd = pipe.fileno()
+        poller = None
+        if os.name == "posix":
+            # poll(), not select(): select() rejects fd numbers >= 1024, which a
+            # long-running server with many open files can reach.
+            poller = select.poll()
+            poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        while not stop.is_set():
+            if poller is not None and not poller.poll(100):
+                continue
+            try:
+                chunk = os.read(fd, 1024)
+            except OSError:
+                return
             if not chunk:
                 return
-            encoded = chunk
             remaining = MAX_OUTPUT_BYTES - len(buffers[name])
             if remaining > 0:
-                buffers[name].extend(encoded[:remaining])
-            if len(encoded) > remaining:
+                buffers[name].extend(chunk[:remaining])
+            if len(chunk) > remaining:
                 exceeded.set()
-                _kill_tree(proc)
 
-    readers = [threading.Thread(target=drain, args=(name, pipe), daemon=True)
+    def release() -> None:
+        """Stop any reader still alive (an escaped grandchild holds the pipe)
+        and close our ends, so nothing outlives the call."""
+        stop.set()
+        for reader in readers:
+            reader.join(timeout=0.5)
+        if any(r.is_alive() for r in readers):
+            return  # never close an fd a live reader may still touch
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                pipe.close()
+            except (OSError, ValueError):
+                pass
+
+    readers = [threading.Thread(target=drain, args=(name, pipe), daemon=True,
+                                name=f"harrier-drain-{name}")
                for name, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr))]
     for reader in readers:
         reader.start()
@@ -300,6 +348,7 @@ def _run_killable(args: list[str], limit: float,
         end = time.monotonic() + 2
         for reader in readers:
             reader.join(timeout=max(0.0, end - time.monotonic()))
+        release()
         raise
     # A grandchild may hold the pipes open after the child exits: bound the
     # wait, then kill the group rather than hang past the deadline.
@@ -309,6 +358,7 @@ def _run_killable(args: list[str], limit: float,
         _kill_tree(proc)
         for reader in readers:
             reader.join(timeout=2)
+    release()
     out = bytes(buffers["stdout"]).decode(errors="replace")
     err = bytes(buffers["stderr"]).decode(errors="replace")
     if exceeded.is_set():
