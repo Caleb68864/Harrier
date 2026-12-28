@@ -206,6 +206,7 @@ def _fetch(url: str, timeout: int = _FETCH_TIMEOUT) -> tuple[int, str, str]:
 
 _RENDER_MAX_BODY = 5_000_000      # per response
 _RENDER_MAX_REQUESTS = 150        # per render
+_RENDER_MAX_TOTAL = 25_000_000    # bytes handed to Chromium per render, all responses
 _RENDER_SKIP_TYPES = {"image", "media", "font"}  # not needed to read page text
 _HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
                "proxy-connection", "te", "trailer", "trailers", "transfer-encoding",
@@ -256,10 +257,12 @@ class _RenderRouter:
     """
 
     def __init__(self, pins: dict[str, str], deadline: float | None,
-                 max_requests: int = _RENDER_MAX_REQUESTS):
+                 max_requests: int = _RENDER_MAX_REQUESTS,
+                 max_total_bytes: int = _RENDER_MAX_TOTAL):
         self.pins = pins
         self.deadline = deadline
         self.remaining = max_requests
+        self.bytes_left = max_total_bytes
         # Responses already fetched (the main document's redirect chain is
         # followed before navigating), served once without a second request.
         self.prefetched: dict[str, tuple[int, dict[str, str], bytes]] = {}
@@ -292,6 +295,10 @@ class _RenderRouter:
             route.abort("blockedbyclient")
             return
         status, headers, body = result
+        if len(body) > self.bytes_left:  # total budget spent: refuse, don't truncate
+            route.abort("blockedbyclient")
+            return
+        self.bytes_left -= len(body)
         route.fulfill(status=status, headers=headers, body=body)
 
     def _serve(self, request):
@@ -432,7 +439,8 @@ def _render_page(url: str, timeout: int = _RENDER_TIMEOUT) -> str | None:
                 "--disable-background-networking",
                 "--disable-component-update",
             ]
-            router = _RenderRouter({host: ip}, deadline=time.monotonic() + timeout)
+            started = time.monotonic()
+            router = _RenderRouter({host: ip}, deadline=started + timeout)
             # Follow the main document's redirects here (each hop checked and
             # pinned), then navigate straight to where they end, so the page
             # has its real URL and Chromium never sees a redirect.
@@ -440,6 +448,7 @@ def _render_page(url: str, timeout: int = _RENDER_TIMEOUT) -> str | None:
                 "text/html,application/xhtml+xml,*/*;q=0.8")}, None)
             if first is None:
                 return None
+            prefetch_spent = time.monotonic() - started
             status, headers, body, final_url = first
             router.prefetched[final_url] = (status, headers, body)
             with sync_playwright() as p:
@@ -450,7 +459,11 @@ def _render_page(url: str, timeout: int = _RENDER_TIMEOUT) -> str | None:
                     # The fetch budget starts now, not before the launch: a cold
                     # first Chromium start can take many seconds, and spending
                     # the budget on it refused every sub-resource.
-                    router.deadline = time.monotonic() + timeout
+                    # What the prefetch already spent comes off it, but never
+                    # more than half, so a slow main document cannot starve the
+                    # sub-resources the launch fix exists to protect.
+                    router.deadline = time.monotonic() + max(
+                        timeout - prefetch_spent, timeout / 2)
                     # Context-wide, so popups and frames are covered too.
                     ctx.route("**/*", router)
                     ctx.route_web_socket("**/*", _close_websocket)

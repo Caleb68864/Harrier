@@ -37,6 +37,8 @@ PUBLIC_MAIL_DOMAINS = frozenset({
     "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
     "msn.com", "yahoo.com", "ymail.com", "aol.com", "icloud.com", "me.com",
     "proton.me", "protonmail.com", "gmx.com", "mail.com", "zoho.com",
+    "pm.me", "protonmail.ch", "gmx.net", "gmx.de", "web.de", "yahoo.co.uk",
+    "hotmail.co.uk", "fastmail.com",
 })
 
 # Username existence hits below this distinctiveness are generic noise (a common

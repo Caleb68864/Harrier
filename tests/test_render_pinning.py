@@ -108,8 +108,13 @@ def _fake_playwright(monkeypatch, routes_to_play):
                 seen["handler"](r)
                 seen["played"].append(r)
 
+        def wait_for_load_state(self, state=None, timeout=None):
+            seen.setdefault("calls", []).append(("load_state", state, timeout))
+            if seen.get("idle_raises"):
+                raise TimeoutError("never idle")
+
         def wait_for_timeout(self, *a):
-            pass
+            seen.setdefault("calls", []).append(("sleep", a[0] if a else None))
 
         def content(self):
             return "<html>ok</html>"
