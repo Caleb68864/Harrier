@@ -304,6 +304,8 @@ class _RenderRouter:
     def _serve(self, request):
         if request.resource_type in _RENDER_SKIP_TYPES:
             return None
+        if self.bytes_left <= 0:  # byte budget spent: do not even download more
+            return None
         key = urldefrag(request.url)[0]
         if request.method == "GET" and key in self.prefetched:
             return self.prefetched.pop(key)

@@ -92,6 +92,42 @@ def test_render_total_byte_cap_refuses_once_spent(monkeypatch):
     assert (first.action, second.action) == ("fulfill", "abort")
 
 
+def test_render_total_byte_cap_stops_fetching_once_spent(monkeypatch):
+    router = verify._RenderRouter({}, deadline=None, max_total_bytes=500)
+    fetched = []
+
+    def fetch(m, u, h, b):
+        fetched.append(u)
+        return 200, {}, b"x" * 500, u
+
+    monkeypatch.setattr(router, "fetch", fetch)
+    for n in range(3):
+        router(_RouteStub(f"http://a.example/{n}"))
+    assert len(fetched) == 1
+
+
+def test_reader_uses_poll_not_select_for_high_fd_numbers():
+    import os
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard < 1100:
+        pytest.skip("fd limit too low")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 1100), hard))
+    held = [os.open("/dev/null", os.O_RDONLY) for _ in range(1030 - 3)]
+    try:
+        # Burn fds until the subprocess pipes land above 1023.
+        while True:
+            fd = os.dup(0)
+            held.append(fd)
+            if fd > 1030:
+                break
+        proc = adapters.run_subprocess([sys.executable, "-c", "print('hello')"])
+    finally:
+        for fd in held:
+            os.close(fd)
+    assert proc.stdout == "hello\n"
+
+
 def test_render_total_default_is_sane():
     assert verify._RENDER_MAX_BODY < verify._RENDER_MAX_TOTAL <= 50_000_000
 

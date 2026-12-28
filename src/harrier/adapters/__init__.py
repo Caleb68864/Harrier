@@ -289,8 +289,14 @@ def _run_killable(args: list[str], limit: float,
         # A reader abandoned after the bounded join sees ``stop`` and exits
         # instead of lingering on a pipe an escaped grandchild holds open.
         fd = pipe.fileno()
+        poller = None
+        if os.name == "posix":
+            # poll(), not select(): select() rejects fd numbers >= 1024, which a
+            # long-running server with many open files can reach.
+            poller = select.poll()
+            poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
         while not stop.is_set():
-            if os.name == "posix" and not select.select([fd], [], [], 0.1)[0]:
+            if poller is not None and not poller.poll(100):
                 continue
             try:
                 chunk = os.read(fd, 1024)
@@ -310,6 +316,8 @@ def _run_killable(args: list[str], limit: float,
         stop.set()
         for reader in readers:
             reader.join(timeout=0.5)
+        if any(r.is_alive() for r in readers):
+            return  # never close an fd a live reader may still touch
         for pipe in (proc.stdout, proc.stderr):
             try:
                 pipe.close()
