@@ -209,6 +209,7 @@ def _fetch(sync_playwright, name, city_or_state, site):
         return run_in_thread(_do)
     except Exception as exc:  # noqa: BLE001
         msg = str(exc).strip().splitlines()[0][:200] if str(exc).strip() else ""
+        msg = re.sub(r"https?://\S+", "<url>", msg)  # the URL carries name and city
         return "ERROR", f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
 
 

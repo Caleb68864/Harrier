@@ -147,3 +147,14 @@ def test_run_subprocess_timeout_not_held_by_escaped_grandchild():
     with pytest.raises(subprocess.TimeoutExpired):
         adapters.run_subprocess([sys.executable, "-c", code], timeout=1)
     assert time.monotonic() - started < 8
+
+
+def test_log_outcome_redacts_city_kwarg(caplog):
+    @log_outcome
+    def fake(name, *, city_or_state=None):
+        return adapters.AdapterResult(status="error", tool="fake",
+                                      reason=f"failed at ?citystatezip={city_or_state}")
+
+    with caplog.at_level(logging.WARNING):
+        fake("Alex Example", city_or_state="Springfield")
+    assert "Springfield" not in caplog.text
