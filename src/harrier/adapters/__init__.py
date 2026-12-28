@@ -155,8 +155,9 @@ def log_outcome(fn: Callable[..., Any]) -> Callable[..., Any]:
                     break
         # Name based adapters may pass first and last names separately.
         selectors.extend(value for value in args[1:] if isinstance(value, str))
-        if isinstance(kwargs.get("last"), str):
-            selectors.append(kwargs["last"])
+        for key in ("last", "city_or_state"):
+            if isinstance(kwargs.get(key), str):
+                selectors.append(kwargs[key])
         safe_reason = redact_selectors(reason, selectors)
         if status is not None and status not in _HEALTHY:
             log.warning("adapter degraded status=%s reason=%s", status,
@@ -294,8 +295,11 @@ def _run_killable(args: list[str], limit: float,
     except BaseException:
         _kill_tree(proc)
         proc.wait()
+        # Bounded: a descendant outside the process group can keep the pipes
+        # open; the timeout must still reach the caller.
+        end = time.monotonic() + 2
         for reader in readers:
-            reader.join()
+            reader.join(timeout=max(0.0, end - time.monotonic()))
         raise
     # A grandchild may hold the pipes open after the child exits: bound the
     # wait, then kill the group rather than hang past the deadline.

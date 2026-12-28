@@ -484,7 +484,8 @@ def _render_page(url: str, timeout: int = _RENDER_TIMEOUT) -> str | None:
     except Exception as exc:  # noqa: BLE001
         first = (str(exc).strip().splitlines() or [""])[0][:200]
         cause = f"{type(exc).__name__}: {first}" if first else type(exc).__name__
-        log.warning("render unavailable: %s", cause)
+        # Playwright errors end "at <url>": the URL carries the username.
+        log.warning("render unavailable: %s", re.sub(r"https?://\S+", "<url>", cause))
         raise RenderUnavailable(cause) from exc
 
 

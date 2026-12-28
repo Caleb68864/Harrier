@@ -135,3 +135,26 @@ def test_sweep_degraded_log_redacts_selectors(caplog):
         sweep._log_degraded(rows, ["not a valid phone number: '+15550100100'"],
                             ["+15550100100"])
     assert "+15550100100" not in caplog.text and "<selector>" in caplog.text
+
+
+def test_run_subprocess_timeout_not_held_by_escaped_grandchild():
+    # A grandchild that leaves the process group keeps the pipes open; the
+    # timeout must still reach the caller instead of hanging on the reader.
+    code = ("import subprocess,sys,time;"
+            "subprocess.Popen([sys.executable,'-c','import time;time.sleep(12)'],"
+            "start_new_session=True);time.sleep(30)")
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        adapters.run_subprocess([sys.executable, "-c", code], timeout=1)
+    assert time.monotonic() - started < 8
+
+
+def test_log_outcome_redacts_city_kwarg(caplog):
+    @log_outcome
+    def fake(name, *, city_or_state=None):
+        return adapters.AdapterResult(status="error", tool="fake",
+                                      reason=f"failed at ?citystatezip={city_or_state}")
+
+    with caplog.at_level(logging.WARNING):
+        fake("Alex Example", city_or_state="Springfield")
+    assert "Springfield" not in caplog.text
